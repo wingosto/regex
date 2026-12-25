@@ -1,0 +1,894 @@
+/* The searches of batch.c, 64 bytes of text at a time as masks with a bit for each. Included once for each W, with these defined:
+ * NAME(x), W, V, LOAD, STORE, SET1, EQ, OR, AND, XOR, SUBS, BITS, HALVES (16 bytes in every lane), SHUFFLE, HIGH (the high halves of all
+ * bytes), BEFORE(prev, x, k) (the vector that begins k bytes before x). */
+
+typedef struct { V v[64 / W]; } NAME(block);
+
+static ALWAYS NAME(block) NAME(load)(const uint8_t *p)
+{
+    NAME(block) x;
+    for (size_t i = 0; i < 64 / W; i++) x.v[i] = LOAD(p + i * W);
+    return x;
+}
+static ALWAYS uint64_t NAME(bits)(NAME(block) x)
+{
+    uint64_t r = 0;
+    for (size_t i = 0; i < 64 / W; i++) r |= (uint64_t)BITS(x.v[i]) << (i * W);
+    return r;
+}
+static ALWAYS uint64_t NAME(is)(NAME(block) x, uint8_t b)
+{
+    for (size_t i = 0; i < 64 / W; i++) x.v[i] = EQ(x.v[i], SET1(b));
+    return NAME(bits)(x);
+}
+/* A set as rx_run_exits() has it; what is not ASCII is in none. */
+static ALWAYS uint64_t NAME(in)(NAME(block) x, const uint8_t *set)
+{
+    static const uint8_t bit[16] = {1, 2, 4, 8, 16, 32, 64, 128};
+    const V t = HALVES(set), b = HALVES(bit);
+    for (size_t i = 0; i < 64 / W; i++) x.v[i] = EQ(AND(SHUFFLE(t, x.v[i]), SHUFFLE(b, AND(HIGH(x.v[i]), SET1(15)))), SET1(0));
+    return ~NAME(bits)(x);
+}
+
+/* The bytes that characters outside ASCII begin with, those in `lead`: bit h - 12 of [l] is for byte 16 * h + l. */
+static ALWAYS uint64_t NAME(leads)(NAME(block) x, const uint8_t *lead)
+{
+    static const uint8_t bit[16] = {[12] = 1, 2, 4, 8};
+    const V low = SET1(15), t = HALVES(lead), b = HALVES(bit);
+    for (size_t i = 0; i < 64 / W; i++) x.v[i] = EQ(AND(SHUFFLE(t, AND(x.v[i], low)), SHUFFLE(b, AND(HIGH(x.v[i]), low))), SET1(0));
+    return ~NAME(bits)(x);
+}
+
+/* Whether the text goes on to be valid UTF-8, from `prev`, the vector before: the method of Keiser and Lemire, "Validating UTF-8 in less than
+ * one instruction per byte". Each bit stands for a mistake that two bytes in a row can be; three tables have to agree on it. A character
+ * that is cut off is only noticed at the byte after it. */
+static ALWAYS bool NAME(valid_utf8)(NAME(block) x, V prev)
+{
+    enum { SHORT = 1, LONG = 2, OVER3 = 4, LARGE = 8, SURR = 16, OVER2 = 32, LARGE2 = 64, OVER4 = 64, CONTS = 128, ANY = SHORT | LONG | CONTS };
+    static const uint8_t high1[16] = {LONG, LONG, LONG, LONG, LONG, LONG, LONG, LONG, CONTS, CONTS, CONTS, CONTS, SHORT | OVER2, SHORT, SHORT | OVER3 | SURR, SHORT | LARGE | LARGE2 | OVER4};
+    static const uint8_t low1[16] = {ANY | OVER3 | OVER2 | OVER4, ANY | OVER2, ANY, ANY, ANY | LARGE, ANY | LARGE | LARGE2, ANY | LARGE | LARGE2, ANY | LARGE | LARGE2,
+        ANY | LARGE | LARGE2, ANY | LARGE | LARGE2, ANY | LARGE | LARGE2, ANY | LARGE | LARGE2, ANY | LARGE | LARGE2, ANY | LARGE | LARGE2 | SURR, ANY | LARGE | LARGE2, ANY | LARGE | LARGE2};
+    static const uint8_t high2[16] = {SHORT, SHORT, SHORT, SHORT, SHORT, SHORT, SHORT, SHORT, LONG | OVER2 | CONTS | OVER3 | LARGE2 | OVER4, LONG | OVER2 | CONTS | OVER3 | LARGE,
+        LONG | OVER2 | CONTS | SURR | LARGE, LONG | OVER2 | CONTS | SURR | LARGE, SHORT, SHORT, SHORT, SHORT};
+    V bad = SET1(0);
+    for (size_t i = 0; i < 64 / W; i++) {
+        const V b = x.v[i], p1 = BEFORE(prev, b, 1), low = SET1(15);
+        const V two = AND(AND(SHUFFLE(HALVES(high1), AND(HIGH(p1), low)), SHUFFLE(HALVES(low1), AND(p1, low))), SHUFFLE(HALVES(high2), AND(HIGH(b), low)));
+        const V more = AND(OR(SUBS(BEFORE(prev, b, 2), SET1(0xE0 - 0x80)), SUBS(BEFORE(prev, b, 3), SET1(0xF0 - 0x80))), SET1(0x80));
+        bad = OR(bad, XOR(more, two));
+        prev = b;
+    }
+    return BITS(EQ(bad, SET1(0))) == (W == 32 ? 0xFFFFFFFFu : 0xFFFFu);
+}
+
+/* The next block: x, and in `here` a bit for each byte that is part of the text. */
+#define BLOCK \
+    uint8_t rest[64]; \
+    const uint8_t *p = hay + at; \
+    uint64_t here = ~(uint64_t)0; \
+    if (RX_UNLIKELY(end - at < 64)) { memset(rest, 0, sizeof rest); memcpy(rest, p, end - at); p = rest; here = ((uint64_t)1 << (end - at)) - 1; } \
+    const NAME(block) x = NAME(load)(p)
+
+/* `in`, with the members that are not ASCII. */
+#define WITH_HIGH(in) \
+    if (q->high == HIGH_BYTES) in |= NAME(bits)(x) & here; \
+    else { \
+        const uint64_t lead = NAME(leads)(x, q->lead) & here; \
+        if (lead | over) in |= high_members(q, hay, at, end, lead, &over); \
+    }
+
+/* Runs start where a member follows a byte that is none, and end the other way round. What the modes are: see there. *wider: whether there were
+ * members that are not ASCII; only for those that count. */
+static ALWAYS size_t NAME(runs)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, rx_match *restrict m, size_t cap, size_t want, bool *restrict wider, const uint32_t mode, bool wide)
+{
+    const bool counts = mode == MODE_LONG || mode == MODE_AFTER;
+    const size_t slack = mode == MODE_ANY ? DENSE : SLACK, off = mode == MODE_LONG ? q->min - 1 : mode == MODE_AFTER ? q->min : 0;
+    const uint32_t shrink = counts ? q->min - 1 : 0;
+    size_t ns = 0, ne = 0;
+    uint64_t carry = 0, over = 0, reach = 0, old[6] = {0};      /* reach: the last byte was a first one, or in what follows it */
+    uint32_t idle = 0;
+    for (; at < end && ne < want && ns + slack <= cap; at += 64) {
+        BLOCK;
+        uint64_t in = NAME(in)(x, q->set[0]) & here, all = 0, f = 0;
+        const uint64_t ascii = in;
+        if (wide) { WITH_HIGH(in) }
+        if (counts && wide) *wider |= in != ascii;
+        if (mode == MODE_FIRST) {
+            f = (NAME(in)(x, q->set[1]) | carry) & in;
+            in &= ((f + in) ^ in) | f;          /* the sum carries from each f to the end of its run */
+        }
+        if (mode == MODE_ANY || mode == MODE_AFTER) {
+            f = NAME(in)(x, q->set[1]) & here;
+            const uint64_t next = (f << 1 | reach) & in;
+            in &= ((next + in) ^ in) | next;    /* what follows a first one */
+            all = in | f;
+            reach = all >> 63;
+        }
+        if (!(in | all | carry)) {
+            if (counts) memset(old, 0, sizeof old);
+            if (q->sure < 0x80 && ++idle >= IDLE) {
+                const size_t to = next_byte(hay, at + 64, end, q->sure);
+                if (to == RX_NONE) return ne;
+                idle = 0;
+                over = 0;
+                at = to - 64;
+            }
+            continue;
+        }
+        idle = 0;
+        if (mode == MODE_ANY) {
+            const uint64_t before = all << 1 | carry;
+            carry = all >> 63;
+            ns += put(m + ns, f & ~in, at, false);
+            ne += put(m + ne, before & ~in, at, true);
+            continue;
+        }
+        if (counts) {                           /* leaves those that have so many before them: twice as many with each step */
+            uint32_t i = 0;
+            for (uint32_t have = 1, left = shrink; left; i++) {
+                const uint32_t k = have < left ? have : left;
+                const uint64_t was = in;
+                in &= in << k | old[i] >> (64 - k);
+                old[i] = was;
+                have += k;
+                left -= k;
+            }
+        }
+        const uint64_t before = in << 1 | carry;
+        carry = in >> 63;
+        ns += put(m + ns, in & ~before, at - off, false);
+        ne += put(m + ne, ~in & before, at, true);
+    }
+    if (at >= end && carry) { m[ne].end = end; m[ne++].pattern = 0; }       /* the text ended with its block: otherwise there is a 0 after it */
+    return ne;
+}
+
+/* Two runs around one byte that is not in them: from those bytes outwards, as they can be far fewer than runs. mid: where the byte is. */
+static ALWAYS size_t NAME(pair)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, rx_match *restrict m, size_t cap, size_t want, size_t *restrict mid, bool wide)
+{
+    size_t n = 0, last = at, run = at, open = RX_NONE, between = 0;     /* run: where the one that reaches the end of a block began. open: a match whose second run may go on */
+    uint64_t carry = 0, over = 0;
+    uint32_t idle = 0;
+    for (; at < end && n < want && n + SLACK <= cap; at += 64) {
+        BLOCK;
+        uint64_t in = NAME(in)(x, q->set[0]) & here;
+        if (wide) { WITH_HIGH(in) }
+        const uint64_t out = ~in, mids = NAME(is)(x, q->close) & here;
+        if (mids | (uint64_t)(open != RX_NONE)) idle = 0;
+        else if (++idle == IDLE) {
+            const size_t to = next_byte(hay, at + 64, end, q->close);
+            if (to == RX_NONE) return n;
+            size_t from = to;                   /* back to where the run before it can begin at the earliest; not further than this has jumped */
+            while (from > at + 64 && (hay[from - 1] >= 0x80 || set_has(q->set[0], hay[from - 1]))) from--;
+            idle = 0;
+            if (from > at + 64) { at = from - 64; carry = over = 0; continue; }
+        }
+        if (open != RX_NONE && out) {
+            const size_t e = at + (size_t)__builtin_ctzll(out);
+            if (e > between + 1) { if (mid) mid[n] = between; m[n++] = (rx_match){open, e, 0}; last = e; }
+            open = RX_NONE;
+        }
+        for (uint64_t c = mids & (in << 1 | carry); c; c &= c - 1) {
+            const uint32_t i = (uint32_t)__builtin_ctzll(c);
+            const uint64_t below = out & (((uint64_t)1 << i) - 1), above = out & ~(uint64_t)1 << i;
+            const size_t start = below ? at + 64 - (size_t)__builtin_clzll(below) : carry ? run : at;
+            if (start < last) continue;                 /* that run is the second of the last match */
+            if (!above) { open = start; between = at + i; break; }
+            const uint32_t e = (uint32_t)__builtin_ctzll(above);
+            if (e == i + 1) continue;
+            if (mid) mid[n] = at + i;
+            m[n++] = (rx_match){start, at + e, 0};
+            last = at + e;
+        }
+        if (out) run = at + 64 - (size_t)__builtin_clzll(out);
+        else if (!carry) run = at;
+        carry = in >> 63;
+    }
+    if (at >= end && open != RX_NONE && end > between + 1) { if (mid) mid[n] = between; m[n++] = (rx_match){open, end, 0}; }
+    return n;
+}
+
+/* more: also classes that have only some characters outside ASCII, and what may not be empty.
+ * From an opening byte to the closing one, if none of set[0] is between: that has what may not be there, and also the closing one. */
+static ALWAYS size_t NAME(between)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, rx_match *restrict m, size_t cap, size_t want, bool more)
+{
+    const size_t begin = at;
+    size_t n = 0, open = RX_NONE;
+    const size_t least = q->min + (size_t)2;
+    uint64_t over = 0;
+    uint32_t idle = 0;
+    bool was_high = false;
+    V prev = SET1(0);
+    for (; at < end && n < want && n + SLACK <= cap; at += 64) {
+        BLOCK;
+        uint64_t o = NAME(is)(x, q->open) & here, bad = 0;
+        const uint64_t high = NAME(bits)(x) & here;
+        const V before = prev;
+        const bool look = (high != 0) | was_high;
+        prev = x.v[64 / W - 1];
+        was_high = high != 0;
+        if (open == RX_NONE && !o) {
+            over = 0;                           /* that is before anything that can open */
+            if (++idle < IDLE) continue;
+            idle = 0;
+            const size_t to = next_byte(hay, at + 64, end, q->open);
+            if (to == RX_NONE) return n;
+            at = to - 64;
+            prev = SET1(0);
+            was_high = false;
+            continue;
+        }
+        idle = 0;
+        if (q->high == HIGH_NONE) bad = high;
+        else if (more && q->high >= HIGH_WORD) {
+            if (high | over) {
+                const uint64_t lead = NAME(leads)(x, q->lead) & here;
+                bad = high & ~high_members(q, hay, at, end, lead, &over);
+            }
+        } else if (q->high == HIGH_CHARS && RX_UNLIKELY(look) && !NAME(valid_utf8)(x, before)) bad = invalid(hay, begin, at, end, high, &open);
+        if (q->twin && !bad) {                  /* every other one opens; nothing here is worth a guess */
+            const size_t odd = open != RX_NONE, k = (size_t)__builtin_popcountll(o);
+            uint64_t left = o;
+            m[n].start = open;
+            for (size_t j = odd; j < odd + k; j += 4) for (size_t i = j; i < j + 4; i++) {
+                const size_t to = at + (size_t)__builtin_ctzll(left | (uint64_t)1 << 63);
+                left &= left - 1;
+                m[n + i / 2].pattern = 0;
+                *(i & 1 ? &m[n + i / 2].end : &m[n + i / 2].start) = to + (i & 1);
+            }
+            n += (odd + k) / 2;
+            if (k) open = (odd + k) & 1 ? at + 63 - (size_t)__builtin_clzll(o) : RX_NONE;
+            continue;
+        }
+        const uint64_t close = NAME(is)(x, q->close) & here, stop = (NAME(in)(x, q->set[0]) & here) | bad;
+        for (;;) {
+            uint64_t s = stop;
+            if (open == RX_NONE) {
+                if (!o) break;
+                const uint32_t i = (uint32_t)__builtin_ctzll(o);
+                open = at + i;
+                s &= ~(uint64_t)1 << i;
+            }
+            if (!s) break;
+            const uint32_t e = (uint32_t)__builtin_ctzll(s);
+            const uint64_t hit = close >> e & (more ? (uint64_t)(at + e + 1 - open >= least) : 1);
+            m[n] = (rx_match){open, at + e + 1, 0};
+            n += hit;
+            o &= ~(uint64_t)0 << e & ~(hit << e);       /* where a match failed, the next one may begin */
+            open = RX_NONE;
+        }
+    }
+    return n;
+}
+
+/* Where one byte of each set after the other ends. *unsure: see rx_batch_search. sets, fours: how many, and how many times four items each has;
+ * 0: look it up. As constants they leave no branch but those on what the text has, which made dates 1.1 and hex 1.3 times as fast. */
+static ALWAYS size_t NAME(fixed)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, rx_match *restrict m, size_t cap, size_t want, size_t *unsure, uint32_t sets, uint32_t fours)
+{
+    size_t n = 0, last = at;
+    uint32_t idle = 0;
+    const size_t len = q->len;
+    (void)fours;
+#if W == 32
+    V old[BATCH_SETS] = {SET1(0)};
+#else
+    uint64_t old[BATCH_SETS] = {0};
+#endif
+    for (; at < end && n < want && n + 64 <= cap; at += 64) {
+        BLOCK;
+        if (q->high && RX_UNLIKELY(NAME(bits)(x) & here)) {     /* then characters are not all of one byte; that only matters where there are such */
+            const uint64_t lead = NAME(leads)(x, q->lead) & here;
+            uint64_t over;
+            if (lead && high_members(q, hay, at, end, lead, &over)) { *unsure = at; break; }
+        }
+        const rx_batch_shifts *const by = q->shifts;
+        uint64_t sure = 0;
+#if W == 32
+        V all = SET1(0xFF);
+#else
+        uint64_t hit = ~(uint64_t)0;
+#endif
+        /* every item's mask, moved to where the match ends, with what comes in from the last block; four items of a set at a time */
+        #pragma GCC unroll 2
+        for (uint32_t i = 0; i < (sets ? sets : q->nsets); i++) {
+            const uint64_t now = (!sets && q->only[i] < 0x80 ? NAME(is)(x, q->only[i]) : NAME(in)(x, q->set[i])) & here;
+            if (i == q->sure_set) sure = now;
+#if W == 32
+            const V v = _mm256_set1_epi64x((long long)now), o = old[i];
+            const uint32_t from = sets ? i * fours * 4 : q->first[i], to = from + (sets ? fours * 4 : q->uses[i]);
+            #pragma GCC unroll 2
+            for (uint32_t k = from; k < to; k += 4) all = AND(all, OR(_mm256_sllv_epi64(v, LOAD(by->left + k)), _mm256_srlv_epi64(o, LOAD(by->right + k))));
+            old[i] = v;
+#else
+            const uint64_t o = old[i] >> 1;
+            for (uint32_t k = q->first[i], to = k + q->uses[i]; k < to; k++) hit &= now << by->left[k] | o >> (by->right[k] - 1);
+            old[i] = now;
+#endif
+        }
+        if (q->sure < 0x80) {
+            if (sure) idle = 0;
+            else if (++idle == IDLE) {
+                const size_t to = next_byte(hay, at + 64, end, q->sure);
+                idle = 0;
+                if (to == RX_NONE) return n;
+                const size_t back = q->high ? 4 * (size_t)q->sure_at : q->sure_at;      /* the most that can be before it in a match */
+                if (to > at + 64 + back) { at = to - back - 64; memset(old, 0, sizeof old); continue; }
+            }
+        }
+#if W == 32
+        const __m128i half = _mm_and_si128(_mm256_castsi256_si128(all), _mm256_extracti128_si256(all, 1));
+        uint64_t hit = (uint64_t)_mm_cvtsi128_si64(_mm_and_si128(half, _mm_unpackhi_epi64(half, half)));
+#endif
+        for (; hit; hit &= hit - 1) {
+            const size_t e = at + (size_t)__builtin_ctzll(hit) + 1;
+            if (e - len < last) continue;
+            m[n++] = (rx_match){e - len, e, 0};
+            last = e;
+        }
+    }
+    return n;
+}
+
+/* Where a byte is b, or b with another case if low is 0x20. */
+static ALWAYS V NAME(letter)(const uint8_t *p, V b, V low) { return EQ(OR(LOAD(p), low), b); }
+
+/* Where a run that begins at `at` ends. */
+static ALWAYS size_t NAME(run_end)(const uint8_t *restrict set, uint8_t q_high, const rx_range *restrict ranges, uint32_t nranges, const uint8_t *restrict hay, size_t at, size_t end)
+{
+    static const uint8_t bit[16] = {1, 2, 4, 8, 16, 32, 64, 128};
+    const V t = HALVES(set), b = HALVES(bit), high = SET1(q_high == HIGH_BYTES ? 0x80 : 0);
+    for (;;) {
+        if (RX_LIKELY(end - at >= W)) {
+            const V v = LOAD(hay + at);
+            const uint32_t out = BITS(EQ(OR(AND(SHUFFLE(t, v), SHUFFLE(b, AND(HIGH(v), SET1(15)))), AND(v, high)), SET1(0)));
+            if (!out) { at += W; continue; }
+            at += (size_t)__builtin_ctz(out);
+        } else {
+            while (at < end && (hay[at] < 0x80 ? set_has(set, hay[at]) : q_high == HIGH_BYTES)) at++;
+            if (at == end) return at;
+        }
+        if (hay[at] < 0x80 || q_high == HIGH_NONE) return at;
+        const size_t n = high_member(q_high, ranges, nranges, hay, at, end);
+        if (!n) return at;
+        at += n;
+    }
+}
+
+/* Which bytes of v are in a set, or are not ASCII if high is 0x80. */
+static ALWAYS V NAME(outside)(V v, V set, V bit, V high)
+{
+    return EQ(OR(AND(SHUFFLE(set, v), SHUFFLE(bit, AND(HIGH(v), SET1(15)))), AND(v, high)), SET1(0));
+}
+/* Where the run begins that ends at `to`, but not before `from`, nor so that it has more than max characters. RX_NONE: fewer than min. */
+static ALWAYS size_t NAME(run_start)(const rx_batch_step *restrict v, const uint8_t *restrict hay, size_t from, size_t to)
+{
+    static const uint8_t bit[16] = {1, 2, 4, 8, 16, 32, 64, 128};
+    const V t = HALVES(v->set), b = HALVES(bit), high = SET1(v->high == HIGH_BYTES ? 0x80 : 0);
+    size_t s = to, n = 0;                       /* characters */
+    while (s - from >= W && !(v->max && n >= v->max)) {
+        const uint32_t out = BITS(NAME(outside)(LOAD(hay + s - W), t, b, high));
+        const uint32_t k = out ? (uint32_t)__builtin_clz(out) - (32 - W) : W;
+        s -= k;
+        n += k;
+        if (k < W) break;
+    }
+    while (s > from && !(v->max && n >= v->max)) {
+        size_t k = 1;
+        if (hay[s - 1] < 0x80) { if (!set_has(v->set, hay[s - 1])) break; }
+        else if (v->high == HIGH_NONE) break;
+        else if (v->high != HIGH_BYTES) {
+            while (k < 4 && s - k > from && (hay[s - k] & 0xC0) == 0x80) k++;
+            if (high_member(v->high, v->ranges, v->nranges, hay, s - k, to) != k) break;
+        }
+        s -= k;
+        n++;
+    }
+    if (v->max && n > v->max) s += n - v->max;      /* the last ones were all of one byte */
+    return n < v->min ? RX_NONE : s;
+}
+/* Words after a run that they can also be in: where one of them is, first or last, with its start in from..to. */
+static ALWAYS uint32_t NAME(spots)(const rx_batch_words *restrict w, const uint8_t *restrict p, bool single)
+{
+    if (single) return BITS(AND(AND(NAME(letter)(p + w->rare[0], SET1(w->byte[0]), SET1(w->fold[0])), NAME(letter)(p + w->rare[1], SET1(w->byte[1]), SET1(w->fold[1]))),
+                                NAME(letter)(p + w->rare[2], SET1(w->byte[2]), SET1(w->fold[2]))));
+    V fit = SET1(0xFF);
+    for (uint32_t k = 0; k < 3; k++) { const V v = LOAD(p + k); fit = AND(fit, AND(SHUFFLE(HALVES(w->lo[k]), AND(v, SET1(15))), SHUFFLE(HALVES(w->hi[k]), AND(HIGH(v), SET1(15))))); }
+    return BITS(EQ(fit, SET1(0))) ^ (W == 32 ? 0xFFFFFFFFu : 0xFFFFu);
+}
+static ALWAYS bool NAME(fits)(const rx_batch_words *restrict w, const uint8_t *restrict hay, size_t s, size_t end, size_t *restrict len)
+{
+    uint8_t rest[BATCH_WORD_LEN];
+    const uint8_t *text = hay + s;
+    if (RX_UNLIKELY(end - s < sizeof rest)) { memset(rest, 0, sizeof rest); if (end > s) memcpy(rest, text, end - s); text = rest; }
+    for (uint32_t k = 0; k < w->n; k++) if (is_word(w, k, text) && w->len[k] <= end - s) { *len = w->len[k]; return true; }
+    return false;
+}
+static ALWAYS size_t NAME(first_of)(const rx_batch_words *restrict w, const uint8_t *restrict hay, size_t from, size_t to, size_t end, size_t *restrict len)
+{
+    const bool single = w->n == 1 && w->min > 1;
+    size_t s = from;
+    for (; s <= to && end - s >= W + BATCH_WORD_LEN; s += W) {
+        uint32_t hit = NAME(spots)(w, hay + s, single);
+        if (to - s < W - 1) hit &= (2u << (to - s)) - 1;
+        for (; hit; hit &= hit - 1) { const size_t p = s + (size_t)__builtin_ctz(hit); if (NAME(fits)(w, hay, p, end, len)) return p; }
+    }
+    for (; s <= to && s < end; s++) if (NAME(fits)(w, hay, s, end, len)) return s;
+    return RX_NONE;
+}
+static ALWAYS size_t NAME(last_of)(const rx_batch_words *restrict w, const uint8_t *restrict hay, size_t from, size_t to, size_t end, size_t *restrict len)
+{
+    const bool single = w->n == 1 && w->min > 1;
+    size_t e = to + 1;                          /* those from there on are done */
+    while (e > from && e + BATCH_WORD_LEN > end) if (e--, NAME(fits)(w, hay, e, end, len)) return e;
+    while (e > from) {
+        const size_t s = e - from >= W ? e - W : from;
+        if (end - s < W + BATCH_WORD_LEN) { if (e--, NAME(fits)(w, hay, e, end, len)) return e; continue; }
+        uint32_t hit = NAME(spots)(w, hay + s, single);
+        if (e - s < W) hit &= (1u << (e - s)) - 1;
+        while (hit) {
+            const uint32_t k = 31 - (uint32_t)__builtin_clz(hit);
+            if (NAME(fits)(w, hay, s + k, end, len)) return s + k;
+            hit ^= 1u << k;
+        }
+        e = s;
+    }
+    return RX_NONE;
+}
+static __attribute__((noinline)) size_t NAME(without)(const uint8_t *restrict p, size_t most, const rx_batch_words *restrict q);
+static __attribute__((noinline)) size_t NAME(seek)(const rx_batch_words *restrict w, const uint8_t *restrict hay, size_t at, size_t end)
+{
+    size_t len;
+    while (at < end) {
+        if (w->n == 1 && w->min > 1 && end - at >= 256 + 128) at += 256 * NAME(without)(hay + at, (end - at - 128) / 256, w);
+        const size_t to = end - at > 255 ? at + 255 : end, s = NAME(first_of)(w, hay, at, to, end, &len);
+        if (s != RX_NONE) return s;
+        at = to + 1;
+    }
+    return RX_NONE;
+}
+/* Step i, a run, the words after it, which it can have in it too, and all that follows. What failed once is not tried again: from there to the end
+ * of the run nothing matches, whatever came before; so no text is searched twice. */
+static __attribute__((noinline)) size_t NAME(gap)(const rx_batch_chain *restrict c, uint32_t i, const uint8_t *restrict hay, size_t e, size_t end, chain_runs *restrict r, size_t *restrict begin);
+/* The steps of a chain from `first` on, at e: where the match ends, or RX_NONE. begin: where each step does, and at last that end. */
+static ALWAYS size_t NAME(steps)(const rx_batch_chain *restrict c, uint32_t first, const uint8_t *restrict hay, size_t e, size_t end, chain_runs *restrict r, size_t *restrict begin, bool gaps)
+{
+    uint32_t i = first;
+    for (; i < c->n; i++) {
+        const rx_batch_step *const v = &c->v[i];
+        begin[i] = e;
+        if (v->words) {
+            const rx_batch_words *const w = v->words;
+            uint8_t rest[BATCH_WORD_LEN];
+            const uint8_t *text = hay + e;
+            if (RX_UNLIKELY(end - e < sizeof rest)) { memset(rest, 0, sizeof rest); if (end > e) memcpy(rest, text, end - e); text = rest; }
+            for (uint32_t k = 0;;) {
+                if (is_word(w, k, text) && w->len[k] <= end - e) { e += w->len[k]; break; }
+                if (w->odd) { const size_t z = odd_word(w, k, hay, e, end); if (z != RX_NONE) { e = z; break; } }
+                if (++k == w->n) goto none;
+            }
+        } else if (gaps && v->gap) {
+            if ((e = NAME(gap)(c, i, hay, e, end, r, begin)) == RX_NONE) goto none;
+            return e;
+        } else {
+            size_t z;
+            if (r->from[i] <= e && e <= r->to[i] && (e == r->to[i] || (hay[e] & 0xC0) != 0x80 || v->high == HIGH_BYTES)) {      /* not from within a character */
+                if (r->failed[i]) goto none;
+                z = r->to[i];
+            } else {
+                const bool before = gaps && e < r->from[i] && r->from[i] <= r->to[i];      /* when going back: then only up to the last one */
+                z = NAME(run_end)(v->set, v->high, v->ranges, v->nranges, hay, e, before ? r->from[i] : end);
+                const bool same = before && z == r->from[i];
+                r->from[i] = e;
+                if (same) { if (r->failed[i]) goto none; z = r->to[i]; }
+                r->to[i] = z;
+                r->failed[i] = false;
+            }
+            if ((e = limited(v, hay, e, z)) == RX_NONE) goto none;
+        }
+    }
+    begin[i] = e;
+    return e;
+none:
+    while (i-- > first) if (!c->v[i].words && !c->v[i].max) r->failed[i] = true;       /* it went as far as it goes: from there on it is always the same */
+    return RX_NONE;
+}
+
+/* run_end for what can be a lot of text: with all characters in the set, 64 bytes are checked to be valid at once. */
+static ALWAYS size_t NAME(long_end)(const rx_batch_step *restrict v, const uint8_t *restrict hay, size_t at, size_t end)
+{
+    if (v->high == HIGH_CHARS && end - at >= 64) {
+        static const uint8_t bit[16] = {1, 2, 4, 8, 16, 32, 64, 128};
+        const V t = HALVES(v->set), b = HALVES(bit), high = SET1(0x80);
+        const size_t from = at;
+        V prev = SET1(0);
+        do {
+            const NAME(block) x = NAME(load)(hay + at);
+            uint64_t out = 0;
+            V any = prev;
+            for (size_t i = 0; i < 64 / W; i++) { out |= (uint64_t)BITS(NAME(outside)(x.v[i], t, b, high)) << (i * W); any = OR(any, x.v[i]); }
+            if (BITS(any) && !NAME(valid_utf8)(x, prev)) break;
+            if (out) return at + (size_t)__builtin_ctzll(out);
+            prev = x.v[64 / W - 1];
+            at += 64;
+        } while (end - at >= 64);
+        if (at > from) for (at--; (hay[at] & 0xC0) == 0x80; at--) {}        /* the last character could go on */
+    }
+    return NAME(run_end)(v->set, v->high, v->ranges, v->nranges, hay, at, end);
+}
+static __attribute__((noinline)) size_t NAME(gap)(const rx_batch_chain *restrict c, uint32_t i, const uint8_t *restrict hay, size_t e, size_t end, chain_runs *restrict r, size_t *restrict begin)
+{
+    static const uint8_t bit[16] = {1, 2, 4, 8, 16, 32, 64, 128};
+    enum { NEAR_BY = 64 };                      /* the first bytes are looked at for the end of the run and the words at once: most gaps are short */
+    const rx_batch_step *const v = &c->v[i];
+    const rx_batch_words *const w = c->v[i + 1].words;
+    const bool lazy = v->gap == 2;
+    size_t more = NEAR_BY, z, s = e, from, len, p, t;       /* lazy: looks at the run a bit at a time */
+    bool done = true, masked = false;
+    uint64_t hit = 0;
+    if (r->from[i] <= e && e <= r->to[i] && (e == r->to[i] || (hay[e] & 0xC0) != 0x80 || v->high == HIGH_BYTES)) z = r->to[i];
+    else {
+        size_t k = 0;                           /* so far all is in the run, and ASCII unless any byte will do */
+        bool ends = false;
+        if (end - e >= NEAR_BY + 2 * BATCH_WORD_LEN) {
+            const V set = HALVES(v->set), b = HALVES(bit), high = SET1(v->high == HIGH_BYTES ? 0x80 : 0);
+            const bool single = w->n == 1 && w->min > 1;
+            uint64_t out = 0, wide = 0;
+            #pragma GCC unroll 4
+            for (size_t j = 0; j < NEAR_BY; j += W) {
+                const V x = LOAD(hay + e + j);
+                out |= (uint64_t)BITS(NAME(outside)(x, set, b, high)) << j;
+                wide |= (uint64_t)BITS(x) << j;
+                hit |= (uint64_t)NAME(spots)(w, hay + e + j, single) << j;
+            }
+            k = out ? (size_t)__builtin_ctzll(out) : NEAR_BY;
+            ends = out && (v->high == HIGH_NONE || !(wide >> k & 1));
+        }
+        if (ends || (lazy && k)) {
+            z = e + k;
+            done = ends;
+            masked = true;
+        } else {
+            const size_t stop = lazy && end - e > more ? e + more : end;
+            const bool before = e < r->from[i] && r->from[i] <= r->to[i] && r->from[i] <= stop;     /* when going back: only up to the last one */
+            z = before && r->from[i] <= e + k ? r->from[i] : NAME(long_end)(v, hay, e + k, before ? r->from[i] : stop);
+            if (before && z == r->from[i]) z = r->to[i];
+            done = before || stop == end || z + 4 <= stop;      /* else it can go on, perhaps from a character that is cut off */
+        }
+        if (done) { r->from[i] = e; r->to[i] = z; }
+    }
+    if (masked && s + v->min <= z) s += v->min;             /* all of one byte */
+    else for (uint32_t k = 0; k < v->min; k++) {
+        if (s >= z) {
+            if (done) return RX_NONE;
+            const size_t stop = end - z > NEAR_BY ? z + NEAR_BY : end;      /* a few characters before one that is not ASCII, and more are needed */
+            z = NAME(long_end)(v, hay, z, stop);
+            done = stop == end || z + 4 <= stop;
+            masked = false;
+            if (s >= z) return RX_NONE;
+        }
+        const uint8_t b = hay[s];
+        s += v->high == HIGH_BYTES || b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
+    }
+    if (r->lost_from[i] <= s && s <= r->lost_to[i]) return RX_NONE;
+    for (from = s;;) {
+        const bool known = s < r->lost_from[i] && r->lost_from[i] <= z;
+        size_t to = known ? r->lost_from[i] - 1 : z;
+        if (masked) {
+            hit = hit >> (from - e) << (from - e);
+            if (to - e < 63) hit &= ((uint64_t)2 << (to - e)) - 1;
+            while (hit) {
+                const uint32_t k = lazy ? (uint32_t)__builtin_ctzll(hit) : 63 - (uint32_t)__builtin_clzll(hit);
+                hit ^= (uint64_t)1 << k;
+                if (!NAME(fits)(w, hay, p = e + k, end, &len)) continue;
+                begin[i + 1] = p;
+                if ((t = NAME(steps)(c, i + 2, hay, p + len, end, r, begin, true)) != RX_NONE) return t;
+            }
+            masked = false;
+            from = z - e < NEAR_BY ? z + 1 : z;             /* what begins right after those bytes was not seen */
+        } else {
+            for (;;) {
+                p = lazy ? NAME(first_of)(w, hay, from, to, end, &len) : NAME(last_of)(w, hay, from, to, end, &len);
+                if (p == RX_NONE) break;
+                begin[i + 1] = p;
+                if ((t = NAME(steps)(c, i + 2, hay, p + len, end, r, begin, true)) != RX_NONE) return t;
+                if (lazy) from = p + 1; else if (p == from) break; else to = p - 1;
+            }
+            from = z + 1;
+        }
+        if (known) { r->lost_from[i] = s; return RX_NONE; }
+        if (done) break;
+        const size_t stop = end - z > (more *= 4) ? z + more : end;
+        z = NAME(long_end)(v, hay, z, stop);
+        done = stop == end || z + 4 <= stop;
+    }
+    r->lost_from[i] = s;
+    r->lost_to[i] = z;
+    return RX_NONE;
+}
+
+/* From p on, how many times 256 bytes have none of two letters at the places r0 and r1. A function of its own, so that the loop has all registers. */
+static __attribute__((noinline)) size_t NAME(without)(const uint8_t *restrict p, size_t most, const rx_batch_words *restrict q)
+{
+    const V b0 = SET1(q->byte[0]), b1 = SET1(q->byte[1]), f0 = SET1(q->fold[0]), f1 = SET1(q->fold[1]);
+    const size_t r0 = q->rare[0], r1 = q->rare[1];
+    size_t k = 0;
+    for (; k < most; k++, p += 256) {
+        V any = SET1(0);
+        #pragma GCC unroll 16
+        for (size_t i = 0; i < 256; i += W) any = OR(any, AND(NAME(letter)(p + i + r0, b0, f0), NAME(letter)(p + i + r1, b1, f1)));
+        if (BITS(any)) break;
+    }
+    return k;
+}
+
+/* Words. Every place where one can begin, by three of its bytes, is compared in full. many: more than BATCH_FEW; the vectors only tell
+ * where one of a group of them can begin, and tables which. single: there is one, of 2 bytes or more. odd: see
+ * rx_batch_words; what could have such a letter in it is left to the engines. bound: \b before or after. run: BATCH_PHRASE; mid: where
+ * the runs begin, or NULL. link: BATCH_CHAIN; groups: n of them for each match, or NULL. That stops at `want` matches, the others after the block. */
+static ALWAYS size_t NAME(words)(const rx_batch *restrict all, const uint8_t *restrict hay, size_t at, size_t end, size_t len, rx_match *restrict m, size_t cap, size_t want, size_t *unsure, size_t *restrict mid, rx_span *restrict groups, size_t ngroups, bool single, bool odd, bool bound, bool run, bool link, bool gaps, bool many)
+{
+    const rx_batch_chain *const restrict c = all->chain;
+    const bool lead = link && c->lead;
+    chain_runs runs;
+    size_t begin[BATCH_STEPS + 1], rare_at = 0, skipped = 0, known = RX_NONE;
+    uint32_t tries = 0;
+    uint64_t before = 0;                        /* which bytes of the last block can be in the first run, if at == known */
+    enum { ATTEMPTS = 64 };
+    uint32_t failed = 0;                        /* since the search was at mark, with n == had */
+    size_t mark = at, had = 0;
+    if (gaps && c->must != 0xFF && next_byte(hay, at, end, c->must) == RX_NONE) return 0;
+    bool jump = link && c->rare != 0xFF;
+    if (link) for (uint32_t i = 0; i < c->n; i++) { runs.from[i] = runs.lost_from[i] = 1; runs.to[i] = runs.lost_to[i] = 0; }
+    const rx_batch_words *const restrict q = all->words;
+    const uint64_t (*const restrict by)[256] = q->by;
+    size_t run_from = 1, run_to = 0;            /* the last one: what begins within it ends there too, so that no byte is looked at over and over */
+    enum { PAST = 64 + 64 };                    /* how far from `at` this may read: 64, and a word or a vector more */
+    uint8_t rest[2 * PAST];
+    size_t n = 0, last = at, copied = RX_NONE;
+    uint32_t idle = 0;
+    const V low = SET1(15), none = SET1(0);
+    V b[3], f[3], lo[3], hi[3];
+    const size_t r0 = q->rare[0], r1 = q->rare[1], r2 = q->rare[2];
+    #pragma GCC unroll 3
+    for (uint32_t k = 0; k < 3; k++) { b[k] = SET1(q->byte[k]); f[k] = SET1(q->fold[k]); lo[k] = HALVES(q->lo[k]); hi[k] = HALVES(q->hi[k]); }
+    for (; at < end && n < want && n + 64 <= cap; at += 64) {
+        if (link && jump && at >= rare_at) {    /* to where a match can begin that has the next rare byte in it */
+            const size_t z = gaps && c->seek ? NAME(seek)(c->v[c->seek].words, hay, at, end) : next_byte(hay, at, end, c->rare);
+            if (z == RX_NONE) break;
+            rx_batch_step upto = {.high = c->upto_high};
+            memcpy(upto.set, c->upto, sizeof upto.set);
+            const size_t to = NAME(run_start)(&upto, hay, at, z);
+            skipped += to - at;
+            at = to;
+            rare_at = z + 1;
+            if (++tries == (c->worth > 256 ? 4u : 16u)) { jump = skipped >= tries * (size_t)c->worth; tries = 0; skipped = 0; }
+        }
+        if (many && !odd && idle >= IDLE && q->first != 0xFF) {         /* none for a while, and they all begin with that */
+            const size_t z = next_byte(hay, at, end, q->first);
+            if (z == RX_NONE) break;
+            at = z;
+            idle = 0;
+        }
+        const uint8_t *p = hay + at;
+        uint64_t hit = 0;
+        uint8_t which[64];
+        if (RX_UNLIKELY(end - at < PAST)) {
+            if (copied == RX_NONE) { copied = at; memset(rest, 0, sizeof rest); memcpy(rest, p, end - at); }
+            p = rest + (at - copied);           /* a zero byte in a word can match what is past the end: see FITS */
+        }
+        if (single) {
+            if (idle >= IDLE) {                 /* none for a while: look for two of the bytes, in more text at a time */
+                if (link && !odd && end - at >= 256 + PAST) {
+                    const size_t k = 256 * NAME(without)(p, (end - at - PAST) / 256, q);
+                    at += k;
+                    p += k;
+                } else
+                while (end - at >= 128 + PAST) {
+                    V any = none;
+                    #pragma GCC unroll 8
+                    for (size_t i = 0; i < 128; i += W) any = OR(any, AND(NAME(letter)(p + i + r0, b[0], f[0]), NAME(letter)(p + i + r1, b[1], f[1])));
+                    if (odd) for (size_t i = 0; i < 128 + BATCH_WORD_LEN; i += W) {      /* one that begins here can have such a letter further on */
+                        const V v = LOAD(p + i), w = LOAD(p + i + 1);
+                        any = OR(any, OR(AND(EQ(v, SET1(0xC5)), EQ(w, SET1(0xBF))), AND(EQ(v, SET1(0xE2)), EQ(w, SET1(0x84)))));
+                    }
+                    if (BITS(any)) break;
+                    at += 128;
+                    p += 128;
+                }
+                idle = 0;
+            }
+            #pragma GCC unroll 4
+            for (size_t i = 0; i < 64; i += W)
+                hit |= (uint64_t)BITS(AND(AND(NAME(letter)(p + i + r0, b[0], f[0]), NAME(letter)(p + i + r1, b[1], f[1])), NAME(letter)(p + i + r2, b[2], f[2]))) << i;
+        } else {
+            #pragma GCC unroll 4
+            for (size_t i = 0; i < 64; i += W) {
+                V fit = SET1(0xFF);
+                #pragma GCC unroll 3
+                for (uint32_t k = 0; k < 3; k++) { const V v = LOAD(p + i + k); fit = AND(fit, AND(SHUFFLE(lo[k], AND(v, low)), SHUFFLE(hi[k], AND(HIGH(v), low)))); }
+                if (!many) STORE(which + i, fit);
+                hit |= (uint64_t)(BITS(EQ(fit, none)) ^ (W == 32 ? 0xFFFFFFFFu : 0xFFFFu)) << i;
+            }
+        }
+        size_t sure = 64;                       /* what begins from there on could have such a letter in it */
+        if (odd) {
+            V any = none;
+            #pragma GCC unroll 6
+            for (size_t i = 0; i < 96; i += W) any = OR(any, LOAD(p + i));
+            if (RX_UNLIKELY(BITS(any))) {
+                for (size_t i = 0; i < 96; i += W) {
+                    const V v = LOAD(p + i), w = LOAD(p + i + 1);
+                    const uint32_t found = BITS(OR(AND(EQ(v, SET1(0xC5)), EQ(w, SET1(0xBF))), AND(EQ(v, SET1(0xE2)), EQ(w, SET1(0x84)))));
+                    if (!found) continue;
+                    const size_t o = i + (size_t)__builtin_ctz(found) + 1;
+                    if (o < sure + q->max) sure = o < q->max ? 0 : o - q->max;
+                    break;
+                }
+                if (sure < 64) hit &= ((uint64_t)1 << sure) - 1;
+            }
+        }
+        if (lead && hit && c->v[0].min) {       /* what comes before has to be long enough: the first few of it are seen here */
+            static const uint8_t bit[16] = {1, 2, 4, 8, 16, 32, 64, 128};
+            const V t = HALVES(c->v[0].set), o = HALVES(bit), high = SET1(c->v[0].high ? 0x80 : 0);
+            uint64_t in = 0;
+            #pragma GCC unroll 4
+            for (size_t i = 0; i < 64; i += W) in |= (uint64_t)(BITS(NAME(outside)(LOAD(p + i), t, o, high)) ^ (W == 32 ? 0xFFFFFFFFu : 0xFFFFu)) << i;
+            if (known != at) before = ~(uint64_t)0;
+            for (uint32_t k = 1; k <= c->v[0].min && k <= 4; k++) hit &= in << k | before >> (64 - k);
+            before = in;
+            known = at + 64;
+        }
+        idle = !hit ? idle + 1 : link ? idle : 0;       /* link: only what is a word counts, see below */
+        for (; hit; hit &= hit - 1) {
+            const size_t i = (size_t)__builtin_ctzll(hit), s = at + i;
+            if (s < last) continue;
+            uint32_t w = 0;
+            uint64_t left = single ? 1 : many ? by[0][p[i]] & by[1][p[i + 1]] & by[2][p[i + 2]] : which[i];
+            if (many && !left) continue;
+            size_t e, z;
+#define FITS (is_word(q, w, p + i) && (e = s + q->len[w]) <= end && (!bound || bounds(q, hay, s, e, len)))
+            for (;;) {
+                if (!single) w = (uint32_t)__builtin_ctzll(left);
+                if (FITS) {
+                    if (link) {
+                        idle = 0;
+                        begin[0] = begin[lead] = s;
+                        if (lead && (begin[0] = NAME(run_start)(&c->v[0], hay, last, s)) == RX_NONE) goto next;
+                        if ((z = NAME(steps)(c, lead + 1u, hay, e, end, &runs, begin, gaps)) != RX_NONE) break;
+                    } else
+                    if (!run) { z = e; break; }
+                    else {
+                        if (run_from <= e && e <= run_to) z = run_to;       /* and that was no match, or this would not be tried */
+                        else { z = NAME(run_end)(all->set[0], all->high, all->ranges, all->nranges, hay, e, end); run_from = e; run_to = z; }
+                        if (z - e >= all->min && (all->close == 0xFF || (z < end && hay[z++] == all->close))) break;
+                    }
+                }
+                if (single || !(left &= left - 1)) goto next;
+            }
+#undef FITS
+            if (run && mid) mid[n] = e;
+            if (link && groups) {
+                rx_span *const g = groups + n * ngroups;
+                if (ngroups) g[0] = (rx_span){begin[0], z};
+                for (size_t j = 1; j < ngroups; j++) {
+                    if (j >= all->ngroups || c->at[j][0].step < 0) { g[j] = (rx_span){RX_NONE, RX_NONE}; continue; }
+                    g[j] = (rx_span){begin[c->at[j][0].step] + c->at[j][0].off, begin[c->at[j][1].step] + c->at[j][1].off};
+                }
+            }
+            m[n++] = (rx_match){link ? begin[0] : s, z, 0};
+            last = z;
+            if (link && n == want) return n;
+            if ((run || link) && last >= at + 64) { at = last - 64; break; }
+            if (link) continue;
+        next:
+            if (link) failed++;
+            if (gaps && failed % 16 == 0 && c->seek && !jump) { jump = true; rare_at = 0; }      /* perhaps it is worth it here */
+            if (link && failed == ATTEMPTS) {
+                if (s - mark < ATTEMPTS * (size_t)c->dense && n - had < ATTEMPTS / 4) { *unsure = s; return n; }       /* what is next begins after s */
+                failed = 0;
+                mark = s;
+                had = n;
+            }
+        }
+        if (odd && RX_UNLIKELY(sure < 64) && at + sure < end) {
+            if (!n) *unsure = at + sure > last ? at + sure : last;
+            break;
+        }
+    }
+    return n;
+}
+
+static __attribute__((noinline)) size_t NAME(many)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len, rx_match *restrict m, size_t cap, size_t want, size_t *unsure, size_t *restrict mid, rx_span *restrict groups, size_t n)
+{
+    const bool odd = q->words->odd;
+#define MANY(odd, bound, run, link, gaps) return NAME(words)(q, hay, at, end, len, m, cap, want, unsure, mid, groups, n, false, odd, bound, run, link, gaps, true)
+    if (q->kind == BATCH_CHAIN) MANY(odd, true, false, true, q->chain->gaps);
+    if (q->kind == BATCH_PHRASE) MANY(odd, true, true, false, false);
+    if (odd) MANY(true, true, false, false, false);
+    if (q->words->before || q->words->after) MANY(false, true, false, false, false);
+    MANY(false, false, false, false, false);
+#undef MANY
+}
+
+/* A function of its own: as a part of the one below it made BATCH_WORDS slower by a tenth. */
+static __attribute__((noinline)) size_t NAME(phrases)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len, rx_match *restrict m, size_t cap, size_t want, size_t *unsure, size_t *restrict mid)
+{
+    const rx_batch_words *const l = q->words;
+#define PHRASE(single, odd, many) return NAME(words)(q, hay, at, end, len, m, cap, want, unsure, mid, NULL, 0, single, odd, true, true, false, false, many)
+    if (l->n == 1 && l->min > 1) { if (l->odd) PHRASE(true, true, false); PHRASE(true, false, false); }
+    if (l->by) return NAME(many)(q, hay, at, end, len, m, cap, want, unsure, mid, NULL, 0);
+    if (l->odd) PHRASE(false, true, false);
+    PHRASE(false, false, false);
+#undef PHRASE
+}
+
+static ALWAYS size_t NAME(links)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len, rx_match *restrict m, size_t want, rx_span *restrict groups, size_t n, size_t *unsure, bool gaps)
+{
+    const rx_batch_words *const l = q->words;
+#define CHAIN(single, odd, many) return NAME(words)(q, hay, at, end, len, m, SIZE_MAX, want, unsure, NULL, groups, n, single, odd, true, false, true, gaps, many)
+    if (l->n == 1 && l->min > 1) { if (l->odd) CHAIN(true, true, false); CHAIN(true, false, false); }
+    if (l->by) return NAME(many)(q, hay, at, end, len, m, SIZE_MAX, want, unsure, NULL, groups, n);
+    if (l->odd) CHAIN(false, true, false);
+    CHAIN(false, false, false);
+#undef CHAIN
+}
+static __attribute__((noinline)) size_t NAME(chains)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len, rx_match *restrict m, size_t want, rx_span *restrict groups, size_t n, size_t *unsure)
+{
+    return NAME(links)(q, hay, at, end, len, m, want, groups, n, unsure, false);
+}
+static __attribute__((noinline)) size_t NAME(gapped)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len, rx_match *restrict m, size_t want, rx_span *restrict groups, size_t n, size_t *unsure)
+{
+    return NAME(links)(q, hay, at, end, len, m, want, groups, n, unsure, true);
+}
+
+static size_t NAME(batch)(const rx_batch *q, const uint8_t *hay, size_t at, size_t end, size_t len, rx_match *m, size_t cap, size_t want, size_t *mid, size_t *unsure, bool *wider)
+{
+    switch (q->kind) {
+    case BATCH_RUN: case BATCH_WORD:
+#define RUNS(mode) case mode: return q->high ? NAME(runs)(q, hay, at, end, m, cap, want, wider, mode, true) : NAME(runs)(q, hay, at, end, m, cap, want, wider, mode, false)
+        switch (q->mode) { RUNS(MODE_ALL); RUNS(MODE_FIRST); RUNS(MODE_ANY); RUNS(MODE_LONG); default: RUNS(MODE_AFTER); }
+#undef RUNS
+    case BATCH_BETWEEN:
+        return q->min || q->high >= HIGH_WORD ? NAME(between)(q, hay, at, end, m, cap, want, true) : NAME(between)(q, hay, at, end, m, cap, want, false);
+    case BATCH_PHRASE: return NAME(phrases)(q, hay, at, end, len, m, cap, want, unsure, mid);
+    case BATCH_WORDS: {
+        const rx_batch_words *const l = q->words;
+        const bool bound = l->before || l->after;
+#define WORDS(single, odd, many) return bound ? NAME(words)(q, hay, at, end, len, m, cap, want, unsure, NULL, NULL, 0, single, odd, true, false, false, false, many) : NAME(words)(q, hay, at, end, len, m, cap, want, unsure, NULL, NULL, 0, single, odd, false, false, false, false, many)
+        if (l->n == 1 && l->min > 1) { if (l->odd) WORDS(true, true, false); WORDS(true, false, false); }
+        if (l->by) return NAME(many)(q, hay, at, end, len, m, cap, want, unsure, NULL, NULL, 0);
+    if (l->odd) WORDS(false, true, false);
+    WORDS(false, false, false);
+#undef WORDS
+    }
+    case BATCH_FIXED:
+#if W == 32
+        switch (q->fours ? q->nsets * 2 + q->fours : 0) {
+        case 3: return NAME(fixed)(q, hay, at, end, m, cap, want, unsure, 1, 1);
+        case 4: return NAME(fixed)(q, hay, at, end, m, cap, want, unsure, 1, 2);
+        case 5: return NAME(fixed)(q, hay, at, end, m, cap, want, unsure, 2, 1);
+        case 6: return NAME(fixed)(q, hay, at, end, m, cap, want, unsure, 2, 2);
+        }
+#endif
+        return NAME(fixed)(q, hay, at, end, m, cap, want, unsure, 0, 0);
+    default:          return q->high ? NAME(pair)(q, hay, at, end, m, cap, want, mid, true) : NAME(pair)(q, hay, at, end, m, cap, want, mid, false);
+    }
+}
+#undef BLOCK
+#undef WITH_HIGH
+#undef NAME
+#undef W
+#undef V
+#undef LOAD
+#undef STORE
+#undef SET1
+#undef EQ
+#undef OR
+#undef AND
+#undef XOR
+#undef SUBS
+#undef BITS
+#undef HALVES
+#undef SHUFFLE
+#undef HIGH
+#undef BEFORE

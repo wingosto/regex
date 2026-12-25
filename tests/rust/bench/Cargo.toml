@@ -1,0 +1,14 @@
+[package]
+name = "rxbench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# only what the regex crate itself turns on, and that is all it gets: features are shared within a build
+[dependencies]
+regex = "=1.13.2"
+regex-automata = { version = "=0.4.19", default-features = false, features = ["std", "syntax", "nfa-pikevm"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
