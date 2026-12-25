@@ -462,5 +462,5 @@ python tools\gen_suite.py                                   # tests/suite_data.h
 
 ## License
 
-Derived from rust-lang/regex, MIT or Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Unicode data:
-`LICENSE-UNICODE`.
+MIT (`LICENSE`). Derived from rust-lang/regex, which is used under its MIT license (`LICENSE-MIT`). The tables in
+`src/unicode_tables.c` are made from data of Unicode, Inc., see https://www.unicode.org/license.txt.
