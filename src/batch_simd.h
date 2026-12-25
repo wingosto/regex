@@ -386,6 +386,17 @@ static ALWAYS size_t NAME(run_start)(const rx_batch_step *restrict v, const uint
     if (v->max && n > v->max) s += n - v->max;      /* the last ones were all of one byte */
     return n < v->min ? RX_NONE : s;
 }
+/* Where the engines have to go on if nothing that was found up to s is a match: the next one can begin in the run before its first word, and s can
+ * be anywhere in that. Not before `last`. */
+static __attribute__((noinline)) size_t NAME(resume)(const rx_batch_chain *restrict c, const uint8_t *restrict hay, size_t last, size_t s)
+{
+    rx_batch_step v = c->v[0];
+    if (!c->lead) return s;
+    v.min = 0;
+    v.max = 0;
+    while (s > last && (hay[s] & 0xC0) == 0x80) s--;        /* not from within a character */
+    return NAME(run_start)(&v, hay, last, s);
+}
 /* Words after a run that they can also be in: where one of them is, first or last, with its start in from..to. */
 static ALWAYS uint32_t NAME(spots)(const rx_batch_words *restrict w, const uint8_t *restrict p, bool single)
 {
@@ -606,6 +617,43 @@ static __attribute__((noinline)) size_t NAME(gap)(const rx_batch_chain *restrict
     return RX_NONE;
 }
 
+/* Whether what comes before step `seek` can be there, going back from z, where that is. True if that is not certain. Words begin at `at` or later, a run
+ * before the first at `last`. */
+static __attribute__((noinline)) bool NAME(behind)(const rx_batch_chain *restrict c, const uint8_t *restrict hay, size_t last, size_t at, size_t z)
+{
+    enum { FAR_BACK = 256 };                    /* no further, or the same text could be looked at for every word in it */
+    const size_t stop = z > FAR_BACK ? z - FAR_BACK : 0;
+    for (uint32_t i = c->seek; i-- > 0;) {
+        const rx_batch_step *const v = &c->v[i];
+        const size_t first = i < c->lead ? last : at, from = first > stop ? first : stop;
+        if (from > first && z - from < BATCH_WORD_LEN) return true;
+        if (v->words) {
+            const rx_batch_words *const w = v->words;
+            size_t len = 0;
+            if (w->odd) return true;
+            for (uint32_t k = 0; k < w->n; k++) {
+                const size_t n = w->len[k];
+                if (n > z - from) continue;
+                const uint8_t *const p = hay + z - n;
+                size_t j = 0;
+                while (j < n && (p[j] | w->v[k].low[j]) == w->v[k].text[j]) j++;
+                if (j < n) continue;
+                if (len && len != n) return true;
+                len = n;
+            }
+            if (!len) return false;
+            z -= len;
+        } else {
+            const size_t s = NAME(run_start)(v, hay, from, z);
+            if (from > first && (s == RX_NONE ? z - from < 4 * (size_t)v->min : s - from < 4)) return true;
+            if (s == RX_NONE) return false;
+            if (!v->sharp && !(v->max && v->min == v->max)) return true;       /* max 0: no limit */
+            z = s;
+        }
+    }
+    return true;
+}
+
 /* From p on, how many times 256 bytes have none of two letters at the places r0 and r1. A function of its own, so that the loop has all registers. */
 static __attribute__((noinline)) size_t NAME(without)(const uint8_t *restrict p, size_t most, const rx_batch_words *restrict q)
 {
@@ -638,6 +686,8 @@ static ALWAYS size_t NAME(words)(const rx_batch *restrict all, const uint8_t *re
     size_t mark = at, had = 0;
     if (gaps && c->must != 0xFF && next_byte(hay, at, end, c->must) == RX_NONE) return 0;
     bool jump = link && c->rare != 0xFF;
+    size_t sixteen = at;                        /* where the last 16 attempts that failed began */
+    bool by_word = gaps && c->seek && !c->check;       /* jump to the next one of `seek`, not to the next `rare` */
     if (link) for (uint32_t i = 0; i < c->n; i++) { runs.from[i] = runs.lost_from[i] = 1; runs.to[i] = runs.lost_to[i] = 0; }
     const rx_batch_words *const restrict q = all->words;
     const uint64_t (*const restrict by)[256] = q->by;
@@ -653,15 +703,21 @@ static ALWAYS size_t NAME(words)(const rx_batch *restrict all, const uint8_t *re
     for (uint32_t k = 0; k < 3; k++) { b[k] = SET1(q->byte[k]); f[k] = SET1(q->fold[k]); lo[k] = HALVES(q->lo[k]); hi[k] = HALVES(q->hi[k]); }
     for (; at < end && n < want && n + 64 <= cap; at += 64) {
         if (link && jump && at >= rare_at) {    /* to where a match can begin that has the next rare byte in it */
-            const size_t z = gaps && c->seek ? NAME(seek)(c->v[c->seek].words, hay, at, end) : next_byte(hay, at, end, c->rare);
+            size_t z = by_word ? NAME(seek)(c->v[c->seek].words, hay, at, end) : next_byte(hay, at, end, c->rare);
+            if (by_word && c->check) while (z != RX_NONE && !NAME(behind)(c, hay, last, at, z)) z = NAME(seek)(c->v[c->seek].words, hay, z + 1, end);
             if (z == RX_NONE) break;
-            rx_batch_step upto = {.high = c->upto_high};
-            memcpy(upto.set, c->upto, sizeof upto.set);
+            rx_batch_step upto = {.high = by_word ? c->word_high : c->upto_high};
+            memcpy(upto.set, by_word ? c->word_upto : c->upto, sizeof upto.set);
             const size_t to = NAME(run_start)(&upto, hay, at, z);
             skipped += to - at;
             at = to;
             rare_at = z + 1;
-            if (++tries == (c->worth > 256 ? 4u : 16u)) { jump = skipped >= tries * (size_t)c->worth; tries = 0; skipped = 0; }
+            const uint32_t worth = by_word ? c->word_worth : c->worth;
+            if (++tries == (worth > 256 ? 4u : 16u)) {
+                jump = skipped >= tries * (size_t)worth;
+                tries = 0;
+                skipped = 0;
+            }
         }
         if (many && !odd && idle >= IDLE && q->first != 0xFF) {         /* none for a while, and they all begin with that */
             const size_t z = next_byte(hay, at, end, q->first);
@@ -782,16 +838,19 @@ static ALWAYS size_t NAME(words)(const rx_batch *restrict all, const uint8_t *re
             if (link) continue;
         next:
             if (link) failed++;
-            if (gaps && failed % 16 == 0 && c->seek && !jump) { jump = true; rare_at = 0; }      /* perhaps it is worth it here */
+            if (gaps && failed % 16 == 0 && c->seek) {
+                if (by_word ? !jump : s - sixteen < 16 * 1024) { jump = by_word = true; rare_at = 0; tries = 0; skipped = 0; }      /* perhaps it is worth it here */
+                sixteen = s;
+            }
             if (link && failed == ATTEMPTS) {
-                if (s - mark < ATTEMPTS * (size_t)c->dense && n - had < ATTEMPTS / 4) { *unsure = s; return n; }       /* what is next begins after s */
+                if (s - mark < ATTEMPTS * (size_t)c->dense && n - had < ATTEMPTS / 4) { *unsure = NAME(resume)(c, hay, last, s); return n; }
                 failed = 0;
                 mark = s;
                 had = n;
             }
         }
         if (odd && RX_UNLIKELY(sure < 64) && at + sure < end) {
-            if (!n) *unsure = at + sure > last ? at + sure : last;
+            if (!n) *unsure = at + sure <= last ? last : link ? NAME(resume)(c, hay, last, at + sure) : at + sure;
             break;
         }
     }

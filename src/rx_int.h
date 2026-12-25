@@ -285,6 +285,7 @@ typedef struct {
     const rx_range *ranges;             /* HIGH_RANGES */
     uint32_t nranges, min, max;
     uint8_t  set[16], high;
+    bool     sharp;                     /* a run: what comes before it cannot end with a member of it, so going back it begins at one place only */
     uint8_t  gap;                       /* the words after it can also be in it: 1: the last place they fit, 2: the first */
 } rx_batch_step;
 typedef struct { int8_t step; uint8_t off; } rx_batch_edge;     /* so far into that step; step -1: the group is never there */
@@ -296,6 +297,9 @@ typedef struct {
     uint8_t  seek;                      /* the step with words after a gap that are looked for instead of `rare`; 0: none */
     uint8_t  n, rare;                   /* a byte that every match has, at the first word or after it; 0xFF: none */
     bool     lead;                      /* it begins with a run, and the word that is searched for is the second step */
+    uint32_t word_worth;                /* the same for `seek` */
+    uint8_t  word_upto[16], word_high;  /* upto, upto_high for that */
+    bool     check;                     /* what is before `seek` has no gap: it is looked at before going there */
     bool     gaps;                      /* some step has a gap */
     bool     open, lines;               /* there is a run without a limit; no match has a \n in it */
     uint8_t  upto[16], upto_high;       /* all that can be from that word to `rare` */

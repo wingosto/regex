@@ -241,10 +241,8 @@ Batches of 256 against `find_iter` of the crate (which has no batches), MB/s on 
 | chain, url | `"url": "https://[^"]*", "tags"` | 8097 | 1776 | 4.6 | 3.7 |
 | chain, email, groups | `(\w+)@(\w+)\.com` | 34183 | 14305 | 2.4 | 2.0 |
 | chain, date \w+, groups | `(\d{4})-(\d{2})-(\d{2}) (\w+)` | 1480 | 454 | 3.3 | 2.8 |
-| chain, date error | `\d{4}-\d{2}-\d{2} error` | 1930 | 1541 | 1.3 | 1.1 |
 | chain, call | `\w+\(\w+\)`, in real files | 9504 | 768 | 12.4 | 8.2 |
 | chain, error on unicode, groups | `error (\w+) (\w+)` | 4688 | 1842 | 2.5 | 2.3 |
-| chain, 3 \w+ and error, groups | `(\w+) (\w+) (\w+) error` | 601 | 516 | 1.2 | 1.2 |
 | chain, absent | `Sherlock \w+ [a-z]+` | 52825 | 37349 | 1.4 | 1.0 |
 | gap, absent | `error.*kangaroo` | 51150 | 2795 | 18.3 | 20.3 |
 | gap, name, url | `"name".*?"url": "https://[^"]*"` | 2902 | 408 | 7.1 | 3.2 |
@@ -255,6 +253,14 @@ Batches of 256 against `find_iter` of the crate (which has no batches), MB/s on 
 | gap, error.*timeout | `error.*timeout` | 3371 | 2075 | 1.6 | 1.7 |
 | gap, error.*?timeout | `error.*?timeout` | 3403 | 2251 | 1.5 | 1.5 |
 | gap, 3 words | `error.*cache.*peer` | 3101 | 2694 | 1.2 | 1.2 |
+| last, 2 \w+ absent | `(\w+) (\w+) kangaroo` | 48601 | 713 | 68.2 | 51.5 |
+| last, \d+ \w+ error | `\d+ \w+ error` | 3481 | 678 | 5.1 | 1.4 |
+| last, json url | `"\w+": "\w+", "url"` | 5540 | 1666 | 3.3 | 3.0 |
+| last, date error | `\d{4}-\d{2}-\d{2} error` | 3728 | 1460 | 2.6 | 2.1 |
+| last, 2 \w+ error | `(\w+) (\w+) error`, frequent | 795 | 560 | 1.4 | 1.1 |
+| last, date absent | `\d{4}-\d{2}-\d{2} kangaroo` | 48045 | 35040 | 1.4 | 25.8 |
+| last, 3 \w+ error | `(\w+) (\w+) (\w+) error`, frequent | 750 | 566 | 1.3 | 1.1 |
+| last, call sizeof | `\w+\(\w+, sizeof`, in real files | 35306 | 31023 | 1.1 | 3.4 |
 | list, 20 words | 20 frequent words | 1836 | 106 | 17.3 | 11.5 |
 | list, 10 words | 10 frequent words | 2695 | 428 | 6.3 | 5.2 |
 | list, \b 12 | `\b(?:12 words)\b` | 1809 | 169 | 10.7 | 7.1 |
@@ -287,8 +293,16 @@ of its own (`noinline`): as a part of the one for the other shapes, it made `wor
 
 `chain` is for what has only one way to match: what follows a run must not be able to begin with a member of it, unless the run has a fixed length, or words follow that it can have in it too (a gap, see below). The search finds the first word as `words` does, goes back over a run before it, and follows the parts after it. If there is a rare byte in a later part, it
 jumps from one of those to the next as long as that pays. What came after a run and did not match is not tried again from within the same run. Where many attempts fail close together the engines
-take over for a while, so such a pattern is about as fast as with `rx_next`: `(\w+) (\w+) (\w+) error`. One that is slower than before is `[ab][bc][cd][de]` (0.82).
-When this was added, `phrase` lost about 3%.
+take over for a while, so such a pattern is about as fast as with `rx_next`.
+
+Before that, if 16 attempts fail within 16 KB, the longest word after the first is looked for instead (`seek`), as in `\d{4}-\d{2}-\d{2} error` or `(\w+) (\w+) error`. From where it is the search goes back over what has to
+come before it (`behind`), at most 256 bytes, as the same text could otherwise be looked at for every such word, and goes on from there only if that can be a match. If the word is rare that is as fast as searching for the word;
+if it is frequent, there is little to gain. Not done from the start, as that made `\w+: \w+ timeout` 12 times slower: there `: ` is rare, and the word is not. `"id": \d+, "name": "[^"]*"` lost 6 to 8% with this, others at most 5%, which is mostly noise.
+
+Where the engines take over, they have to start where the run before the first word begins, not where the last attempt failed (`resume`). At first they did not, and `[a-z]+ error` lost the beginning of a match such as
+`errorerrorerror error` if the run was long (`long_starts()` in `tests/features.c`).
+
+When `chain` was added, `phrase` lost about 3%.
 
 In a gap, as in `error.*timeout`, the words after the run are looked for from its end backwards, or with `.*?` from its start on, until what follows them matches as well. For short gaps
 the end and the words are found together, in the same 64 bytes. From where on all failed in a run is remembered, and so is where the run ends, so no text is looked at over and over: the time

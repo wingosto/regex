@@ -673,10 +673,31 @@ static uint8_t plan_chain(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t 
     }
     c->worth = !longer || best < rx_byte_rank(q->words->byte[0]) ? 256 : 2048;
     for (uint32_t i = lead, most = 1; i + 1 < n; i++) if (v[i].gap && v[i + 1].words->min > most) { most = v[i + 1].words->min; c->seek = (uint8_t)(i + 1); }
-    for (uint32_t i = 0; i < n; i++) c->gaps = c->gaps || v[i].gap;
-    if (c->gaps) c->dense = 4;                  /* those that fail take little time */
+    bool gaps = false;
+    for (uint32_t i = 0; i < n; i++) gaps = gaps || v[i].gap;
+    if (!gaps) {                                /* the longest word after the first */
+        uint32_t most = 2;
+        for (uint32_t i = lead + 1u; i < n; i++) if (v[i].words && !v[i].words->odd && v[i].words->min > most) { most = v[i].words->min; c->seek = (uint8_t)i; }
+        if (longer && most < 4) c->seek = 0;
+    }
+    for (uint32_t i = 1; i < n; i++) {
+        rx_batch_step *const a = &c->v[i];
+        const rx_batch_step *const b = &c->v[i - 1];
+        if (a->words) continue;
+        a->sharp = !b->words ? b->min && !runs_overlap(a, b) : !b->words->odd;
+        for (uint32_t k = 0; b->words && k < b->words->n; k++) {
+            const uint32_t e = b->words->len[k] - 1u;
+            const uint8_t y = b->words->v[k].text[e];
+            if (y >= 0x80 ? a->high != HIGH_NONE : set_has(a->set, y) || set_has(a->set, y ^ b->words->v[k].low[e])) a->sharp = false;
+        }
+    }
+    c->check = !gaps && c->seek;
+    c->gaps = gaps || c->seek;                  /* that function is for both */
+    if (gaps) c->dense = 4;                     /* those that fail take little time */
     c->must = 0xFF;
-    if (c->seek) { last = c->seek; c->worth = 128; c->must = c->rare; if (c->rare == 0xFF) c->rare = 0; }
+    c->word_worth = gaps ? 128 : 32;            /* without gaps it is nearly always a match */
+    for (uint32_t i = lead; c->seek && i <= c->seek; i++) add_step(c->word_upto, &c->word_high, &v[i]);
+    if (c->seek && gaps) { last = c->seek; c->worth = 128; c->must = c->rare; if (c->rare == 0xFF) c->rare = 0; }
     for (uint32_t i = lead; c->rare != 0xFF && i <= last; i++) add_step(c->upto, &c->upto_high, &v[i]);
     for (uint32_t i = 0; i < n; i++) { add_step(c->all, &high, &v[i]); c->open = c->open || (!v[i].words && !v[i].max); }
     c->lines = !set_has(c->all, '\n');

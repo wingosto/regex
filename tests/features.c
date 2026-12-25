@@ -1753,7 +1753,8 @@ static void quiet_text(void)
 static void long_gaps(void)
 {
     static const struct { const char *pat, *text; } v[] = {{"ab(?s:.*)ab(?s:.*)aa", "abcab"}, {"a[a-c]*aa[a-c]*[zq]?z[^x]*?b", "a"}, {"bab[^z]*(ab|c)[a-c]*(?:z|q)", "ab"}, {"(ab|c)[^z]*ab[a-c]*(ab|c).+z", "abcab"}, {"error.*timeout.*\\n.*zzz", "error timeout "},
-        {"a.*b", "a"}, {"a.*?b.*?c.*?d", "abc"}, {"a.*b.*c.*d", "abc"}, {"ab(?s:.*?)c", "ab"}};
+        {"a.*b", "a"}, {"a.*?b.*?c.*?d", "abc"}, {"a.*b.*c.*d", "abc"}, {"ab(?s:.*?)c", "ab"},
+        {"=[^=]+ error", "error error "}, {"[0-9][^0-9]+ error", "a error "}, {"-[a-z ]+-[a-z ]+ error", "x error"}, {"[^ ]+=[^=]+ error", " error"}};
     enum { LEN = 1 << 20 };
     char *const hay = malloc(LEN);
     const clock_t begin = clock();
@@ -1775,6 +1776,187 @@ static void long_gaps(void)
     if (s > 20) printf("long gaps took %.1f s\n", s);
     CHECK(s <= 20);
     free(hay);
+}
+
+/* A match that begins with a long run, in which the engines take over: its beginning was lost. */
+static void long_starts(void)
+{
+    static const struct { const char *pat, *in, *end; } v[] = {{"[a-z]+ error", "error", " error"}, {"[a-z]* error", "error", " error"}, {"[^ ]+ error", "\xC3\xA9" "error", " error"}, {"([^ ]+) error [a-z]+", "-error", " error x"},
+        {"[a-z]+-timeout", "timeout", "-timeout"},
+#if RX_WITH_UNICODE_CASE
+        {"[a-z]+ (?i:session)", "a", " \xC5\xBF" "ession"}, {"[^ ]+ (?i:session)", "\xC3\xA9", " se\xC5\xBF" "sion"}, {"[a-z]+-(?i:task)", "ab", "-tas\xE2\x84\xAA"},
+        {"[0-9]+(?i:passed)", "7", "pa\xC5\xBF" "sed"}, {"[0-9]+(?i:task)", "42", "tas\xE2\x84\xAA"},
+#endif
+        };
+#if RX_BATCH && RX_WITH_AVX2
+    const int before = rx_avx2_known;
+#endif
+    size_t wrong = 0;
+    for (size_t p = 0; p < sizeof v / sizeof *v; p++) {
+        rx_regex *re = make(v[p].pat, 0), *vm = make(v[p].pat, RX_PIKE_ONLY);
+        CHECK(!RX_BATCH || !strcmp(rx_describe(re).batch, "chain"));
+        for (size_t times = 1; times < 200; times++) {
+            char hay[2000] = "1 ";
+            size_t len = 2;
+            for (size_t i = 0; i < times; i++) { memcpy(hay + len, v[p].in, strlen(v[p].in)); len += strlen(v[p].in); }
+            memcpy(hay + len, v[p].end, strlen(v[p].end));
+            len += strlen(v[p].end);
+#if RX_BATCH && RX_WITH_AVX2
+            rx_avx2_known = times & 1 ? 1 : before;
+#endif
+            wrong += !same_in_batches(re, vm, hay, len, 5, times & 2);
+        }
+        rx_free(re); rx_free(vm);
+    }
+#if RX_BATCH && RX_WITH_AVX2
+    rx_avx2_known = before;
+#endif
+    CHECK(!wrong);
+}
+
+/* Runs and words, and at last a longer word, which is what is looked for if attempts fail close together. */
+static void random_tails(void)
+{
+    static const char *const part[] = {"[0-9]{2}", "[0-9]+", "[a-z]+", "([a-z]+)", "[a-c]{2,3}", "[a-z]*", "[^ ]+", "[0-9]{2}-[0-9]{2}", "(?:ab|abc)", "(?:a|ba)", "x?", "[ab]{4}", "[a-e ]{5}", "[^-]*", "[^ ]{70}", "[^=]+",
+#if RX_WITH_UNICODE_PERL
+        "\\w+", "(\\w+)", "\\S+", "\\d{2}",
+#endif
+#if RX_WITH_UNICODE_CASE
+        "(?i:sa)",
+#endif
+        "\xC3\xA9"}, *const gap[] = {" ", " ", "-", ": ", "=", "", ", ", "<"}, *const last[] = {"error", "error", "ab error", "(?:error|failed)", "eee", "timeout", "rere",
+#if RX_WITH_UNICODE_CASE
+        "(?i:error)", "(?i:ask)",
+#endif
+        }, *const noise[] = {" ", "-", "=", ": ", "12", "7", "ab", "abc", "a", "ba", "error", "error", "eee", "failed", "ERROR", "timeout", "\n", "x", "\xC3\xA9", "\xC5\xBF", "\xFF", ", ", " error", "-error", "rere", "sa", "<", "12-34 ",
+        "........................................................................."};
+#define ANY(a) a[rnd(sizeof a / sizeof *a)]
+#ifdef RX_GUARD
+    const int patterns = 250;
+#else
+    const int patterns = 2000;
+#endif
+    enum { TEXT = 4000 };
+    size_t wrong = 0, chains = 0;
+    char *const hay = malloc(TEXT + 100);
+#if RX_BATCH && RX_WITH_AVX2
+    const int before = rx_avx2_known;
+#endif
+    for (int p = 0; p < patterns; p++) {
+        char pat[300] = "";
+        for (uint32_t i = 1 + rnd(4); i-- > 0;) { strcat(pat, ANY(part)); strcat(pat, ANY(gap)); }
+        strcat(pat, ANY(last));
+        if (!rnd(3)) strcat(pat, ANY(part));
+        rx_regex *re = make(pat, 0), *vm = make(pat, RX_PIKE_ONLY);
+        rx_cache *cv = rx_cache_new(vm);
+        rx_team *t = rx_team_new(re, 3);
+        size_t bad_here = 0;
+        chains += !strcmp(rx_describe(re).batch, "chain");
+        for (int k = 0; k < 6; k++) {
+            const char *few[6];
+            for (int i = 0; i < 6; i++) few[i] = ANY(noise);
+            const size_t want = rnd(k % 3 ? 500 : TEXT);
+            const bool from_few = rnd(3);
+            size_t len = 0;
+            while (len < want) {
+                const char *const b = from_few ? few[rnd(6)] : ANY(noise);
+                memcpy(hay + len, b, strlen(b));
+                len += strlen(b);
+            }
+#if RX_BATCH && RX_WITH_AVX2
+            rx_avx2_known = k & 1 ? 1 : before;
+#endif
+            bad_here += !same_in_batches(re, vm, hay, len, 1 + rnd(100), k & 2);
+            if (k) continue;
+            rx_team_tune(t, 40 + rnd(500), rnd(700));
+            bad_here += !same_by_team(t, vm, cv, hay, len);
+        }
+        if (bad_here) printf("%s: %zu wrong\n", pat, bad_here);
+        wrong += bad_here;
+        rx_team_free(t);
+        rx_cache_free(cv);
+        rx_free(re); rx_free(vm);
+    }
+#undef ANY
+#if RX_BATCH && RX_WITH_AVX2
+    rx_avx2_known = before;
+#endif
+    free(hay);
+    CHECK(!wrong);
+    CHECK(!RX_BATCH || chains > (size_t)patterns / 4);
+}
+
+/* The same with texts made for the pattern: most of it has all but the last word, so that attempts fail and that word is looked for, and then some
+ * that match or nearly do, also with more before the word than the search goes back over. */
+static void made_tails(void)
+{
+    static const struct { const char *pat, *like[3]; } part[] = {{"[0-9]{2}", {"12", "07", "345"}}, {"(?:ba|a)", {"a", "ba", "ba"}}, {"[a-e]{2}", {"ab", "ae", "ce"}}, {"[a-z]+", {"ab", "error", NULL}}, {"([a-z]+)", {"x", "eeee", NULL}}, {"[a-z]*", {"", "a", NULL}}, {"[^ ]+", {"a-b", "\xC3\xA9", NULL}}, {"[^=]+", {"a b", "- error", NULL}},
+        {"(?:a|ba)", {"a", "ba", "ba"}}, {"(?:ab|abc)", {"ab", "abc", "ab"}}, {"[ab]{4}", {"abab", "aaaaa", "bbbb"}}, {"[a-c]{2,3}", {"ab", "abc", "abca"}}, {"[a-z\\x{e9}]{70}", {"a", NULL, NULL}},
+#if RX_WITH_UNICODE_CASE
+        {"(?i:sa)", {"SA", "\xC5\xBF" "a", "sa"}}, {"(?i:k)", {"k", "\xE2\x84\xAA", "K"}},
+#endif
+        }, last[] = {{"error", {"error", "error", "erro"}}, {"(?:error|failed)", {"error", "failed", "faile"}}, {"eeee", {"eeee", "eeeee", "eeeeee"}}, {"aba", {"aba", "ababa", "abaaba"}},
+#if RX_WITH_UNICODE_CASE
+        {"(?i:error)", {"ERROR", "error", "Error"}}, {"(?i:ask)", {"ask", "a\xC5\xBFk", "AS\xE2\x84\xAA"}},
+#endif
+        };
+    static const char *const gap[] = {" ", "-", "=", ": ", "", ""};
+    enum { PARTS = sizeof part / sizeof *part, LASTS = sizeof last / sizeof *last, TEXT = 12000 };
+#ifdef RX_GUARD
+    const int patterns = 400;
+#else
+    const int patterns = 4000;
+#endif
+    size_t wrong = 0, chains = 0;
+    char *const hay = malloc(TEXT + 4000);
+#if RX_BATCH && RX_WITH_AVX2
+    const int before = rx_avx2_known;
+#endif
+    for (int p = 0; p < patterns; p++) {
+        char pat[300] = "";
+        uint32_t n = 1 + rnd(3), a[3], g[3];
+        uint32_t end = rnd(LASTS);
+        for (uint32_t i = 0; i < 3; i++) { a[i] = rnd(PARTS); g[i] = rnd(6); }
+        if (p % 40 == 0) { n = 3; a[0] = a[2] = 0; a[1] = 1; g[0] = g[1] = 4; g[2] = 0; }      /* words of different lengths between runs */
+        if (p % 40 == 1) { n = 2; a[0] = 0; a[1] = 2; g[0] = 1; g[1] = 4; end = 2; }           /* the last word, and again one byte further on */
+        for (uint32_t i = 0; i < n; i++) { strcat(pat, part[a[i]].pat); strcat(pat, gap[g[i]]); }
+        strcat(pat, last[end].pat);
+        rx_regex *re = make(pat, 0), *vm = make(pat, RX_PIKE_ONLY);
+        chains += !strcmp(rx_describe(re).batch, "chain");
+        for (int k = 0; k < 4; k++) {
+            const size_t want = 500 + rnd(k ? 2500 : TEXT - 500);
+            const uint32_t seldom = 2 + rnd(60);
+            size_t len = 0;
+            while (len < want) {
+                const bool full = len > 400 && !rnd(seldom);
+                for (uint32_t i = 0; i < n; i++) {
+                    const char *b = part[a[i]].like[rnd(3)];
+                    if (!b) {                   /* a long one, at times about as long as the search goes back */
+                        const size_t l = !full || rnd(2) ? rnd(6) : rnd(3) ? 200 + rnd(100) : rnd(600);
+                        for (size_t j = 0; j < l; j++) hay[len++] = "aeb"[rnd(3)];
+                    } else { memcpy(hay + len, b, strlen(b)); len += strlen(b); }
+                    b = gap[g[i]];
+                    memcpy(hay + len, b, strlen(b)); len += strlen(b);
+                }
+                const char *const b = full ? last[end].like[rnd(3)] : rnd(2) ? " " : "; ";
+                memcpy(hay + len, b, strlen(b)); len += strlen(b);
+                if (rnd(2)) hay[len++] = "\n .-"[rnd(4)];
+            }
+#if RX_BATCH && RX_WITH_AVX2
+            rx_avx2_known = k & 1 ? 1 : before;
+#endif
+            const bool ok = same_in_batches(re, vm, hay, len, 1 + rnd(100), k & 2);
+            if (!ok) printf("%s: wrong\n", pat);
+            wrong += !ok;
+        }
+        rx_free(re); rx_free(vm);
+    }
+#if RX_BATCH && RX_WITH_AVX2
+    rx_avx2_known = before;
+#endif
+    free(hay);
+    CHECK(!wrong);
+    CHECK(!RX_BATCH || chains > (size_t)patterns / 5);
 }
 
 /* Lists of up to 64 words and some more, by themselves and with something around them. */
@@ -2069,6 +2251,9 @@ int main(void)
     words_and("phrase", PHRASES);
     words_and("chain", CHAINS);
     random_chains();
+    long_starts();
+    random_tails();
+    made_tails();
     random_lists();
 #if RX_WITH_UNICODE_CASE
     cut_words();
