@@ -769,6 +769,7 @@ static inline bool groups_can(const rx_input *in) { return !(in->anchored && in-
 
 static bool search_once(const rx_regex *re, rx_cache *c, const rx_input *in, rx_match *m, want w)
 {
+    rx_input rest;                      /* `in` may come to point to it, until the end */
     /* the shortest match can be a literal other than the preferred one */
     if (re->strategy == RX_S_LITERAL && (!in->earliest || w == WANT_BOOL)) {
         rx_span s;
@@ -786,7 +787,6 @@ static bool search_once(const rx_regex *re, rx_cache *c, const rx_input *in, rx_
         if (r == RX_GAVE_UP) {
             if (re->strategy != RX_S_CORE && !in->anchored) RX_TRACE("that did not work out; searching the ordinary way");
             const bool plain = !in->anchored && re->fwd.start != re->fwd.start_unanchored;
-            rx_input rest;
             if (RX_UNLIKELY(c->rest) && groups_can(in)) {
             grouped:
                 r = (in->earliest ? shortest_grouped : search_grouped)(re, c, in, m, w);

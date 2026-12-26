@@ -44,12 +44,17 @@ add_library(rx_flags INTERFACE)
 target_compile_features(rx_flags INTERFACE c_std_17)
 target_compile_options(rx_flags INTERFACE $<$<CONFIG:Release>:-O2>)       # after the -O3 of CMake: what everything was measured with
 target_compile_options(rx_flags INTERFACE -fno-math-errno -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wcast-qual -Wundef
-  $<$<C_COMPILER_ID:Clang,AppleClang>:-Wno-string-conversion> $<$<BOOL:${RX_WERROR}>:-Werror>)
+  $<$<C_COMPILER_ID:Clang,AppleClang>:-Wno-string-conversion -Wno-pass-failed>
+  $<$<AND:$<C_COMPILER_ID:GNU>,$<VERSION_LESS:$<C_COMPILER_VERSION>,16>>:-Wno-clobbered>      # sees things around setjmp that are not there
+  $<$<BOOL:${RX_WERROR}>:-Werror>)
 # A universal binary for macOS is compiled for both processors at once: there -Xarch_x86_64 keeps the option from the other one.
 if(APPLE AND CMAKE_OSX_ARCHITECTURES MATCHES "x86_64")
   target_compile_options(rx_flags INTERFACE "SHELL:-Xarch_x86_64 -march=${RX_ARCH}")
 elseif(NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND RX_ARCH)
   target_compile_options(rx_flags INTERFACE -march=${RX_ARCH})
+endif()
+if(WIN32)
+  target_compile_definitions(rx_flags INTERFACE __USE_MINGW_ANSI_STDIO=1)      # or GCC before 14 does not know %zu
 endif()
 if(RX_SANITIZE)
   target_compile_options(rx_flags INTERFACE -fsanitize=${RX_SANITIZE} -fno-sanitize-recover=all -fno-omit-frame-pointer -g)

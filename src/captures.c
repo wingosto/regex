@@ -151,6 +151,7 @@ bool rx_onepass_build(rx_ctx *x, const rx_nfa *nfa, bool only_patterns, bool all
         for (uint32_t p = 0; ok && p < nfa->npat; p++) ok = op_state(&b, nfa->pat_start[p]) != 0;
         while (ok && b.ntodo) ok = op_expand(&b, b.todo[--b.ntodo], &seen, mem + 4 * n, eps);
     }
+    if (!ok) { free(b.tab); free(b.mat); free(mem); free(eps); return false; }
     rx_jmp outer;
     memcpy(&outer, &x->fail, sizeof outer);
     if (rx_setjmp(x->fail)) {                           /* what is below ran out of memory */
@@ -159,23 +160,21 @@ bool rx_onepass_build(rx_ctx *x, const rx_nfa *nfa, bool only_patterns, bool all
         x->err = (rx_error){0};
         return false;
     }
-    if (ok) {
-        uint64_t *tab = rx_alloc(x, ((size_t)b.o.n << b.o.shift) * sizeof *tab), *mat = rx_alloc(x, b.o.n * sizeof *mat);
-        uint32_t *starts = rx_alloc(x, nfa->npat * sizeof *starts), *sets = rx_alloc(x, b.nsets * sizeof *sets);
-        memcpy(sets, b.sets, b.nsets * sizeof *sets);
-        b.o.looks = sets;
-        memcpy(tab, b.tab, ((size_t)b.o.n << b.o.shift) * sizeof *tab);
-        memcpy(mat, b.mat, b.o.n * sizeof *mat);
-        for (uint32_t p = 0; p < nfa->npat; p++) starts[p] = b.ids[nfa->pat_start[p]];
-        b.o.tab = tab;
-        b.o.mat = mat;
-        b.o.pat_start = starts;
-        op_runs(x, nfa, &b.o);
-        *out = b.o;
-    }
+    uint64_t *tab = rx_alloc(x, ((size_t)b.o.n << b.o.shift) * sizeof *tab), *mat = rx_alloc(x, b.o.n * sizeof *mat);
+    uint32_t *starts = rx_alloc(x, nfa->npat * sizeof *starts), *sets = rx_alloc(x, b.nsets * sizeof *sets);
+    memcpy(sets, b.sets, b.nsets * sizeof *sets);
+    b.o.looks = sets;
+    memcpy(tab, b.tab, ((size_t)b.o.n << b.o.shift) * sizeof *tab);
+    memcpy(mat, b.mat, b.o.n * sizeof *mat);
+    for (uint32_t p = 0; p < nfa->npat; p++) starts[p] = b.ids[nfa->pat_start[p]];
+    b.o.tab = tab;
+    b.o.mat = mat;
+    b.o.pat_start = starts;
+    op_runs(x, nfa, &b.o);
+    *out = b.o;
     memcpy(&x->fail, &outer, sizeof outer);
     free(b.tab); free(b.mat); free(mem); free(eps);
-    return ok;
+    return true;
 }
 
 /* The end of a run, if it is within 16 bytes, else some place in it. */

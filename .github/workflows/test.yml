@@ -33,16 +33,21 @@ jobs:
           - { name: guard Linux x86-64, os: ubuntu-24.04, cc: gcc, options: -DRX_GUARD=ON -DRX_FUZZ=60 }
           - { name: guard macOS ARM, os: macos-15, cc: clang, options: -DRX_GUARD=ON -DRX_FUZZ=60 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Ninja
         if: runner.os == 'Windows'
         run: choco install ninja -y --no-progress
       - name: Build
-        run: |
+        shell: bash
+        run: |                          # what went wrong is also shown to those who are not signed in
           cmake -S . -B build/cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=${{ matrix.cc }} -DRX_WERROR=ON ${{ matrix.options }}
-          cmake --build build/cmake --parallel 4
+          cmake --build build/cmake --parallel 4 > build.log 2>&1 || { cat build.log; grep -E 'error|undefined' build.log | head -9 | sed 's/^/::error::/'; exit 1; }
       - name: Test
-        run: ctest --test-dir build/cmake --parallel 4 --output-on-failure --timeout 1800 -R "${{ matrix.only || '.' }}"
+        shell: bash
+        run: |
+          ctest --test-dir build/cmake --parallel 4 --output-on-failure --timeout 1800 -R "${{ matrix.only || '.' }}" > test.log 2>&1 && ok=1 || ok=
+          cat test.log
+          test $ok || { grep -E 'FAIL|ERROR|GUARD|WARNING|runtime error|    #[0-5] |\*\*\*' test.log | head -9 | sed 's/^/::error::/'; exit 1; }
       - name: Try the program
         shell: bash
         run: |

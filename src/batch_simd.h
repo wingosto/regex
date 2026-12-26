@@ -295,7 +295,9 @@ static ALWAYS size_t NAME(fixed)(const rx_batch *restrict q, const uint8_t *rest
         uint64_t hit = ~(uint64_t)0;
 #endif
         /* every item's mask, moved to where the match ends, with what comes in from the last block; four items of a set at a time */
+#if defined __clang__ || __GNUC__ >= 16                /* older ones warn that they do not need it, and that cannot be turned off */
         #pragma GCC unroll 2
+#endif
         for (uint32_t i = 0; i < (sets ? sets : q->nsets); i++) {
             const uint64_t now = (!sets && q->only[i] < 0x80 ? NAME(is)(x, q->only[i]) : NAME(in)(x, q->set[i])) & here;
             if (i == q->sure_set) sure = now;

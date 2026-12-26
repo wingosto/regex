@@ -36,10 +36,11 @@ typedef void *rx_jmp[5];
 #define rx_longjmp(buf) __builtin_longjmp((buf), 1)
 #endif
 
-void *memcpy(void *restrict to, const void *restrict from, size_t n);
-void *memmove(void *to, const void *from, size_t n);
-void *memset(void *p, int c, size_t n);
-int memcmp(const void *a, const void *b, size_t n);
+/* in brackets, as Apple has macros of these names */
+void *(memcpy)(void *restrict to, const void *restrict from, size_t n);
+void *(memmove)(void *to, const void *from, size_t n);
+void *(memset)(void *p, int c, size_t n);
+int (memcmp)(const void *a, const void *b, size_t n);
 void *rx_port_malloc(size_t n);
 void *rx_port_realloc(void *p, size_t n);
 void rx_port_free(void *p);
