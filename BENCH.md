@@ -1,0 +1,353 @@
+# Benchmarks
+
+All of these are of 2026-12-24 to 26, on one laptop: Intel i7-11850H (8 cores, 16 threads), Windows 11, gcc 16.1 `-O2 -march=x86-64-v2` with link-time
+optimization. Rust is the `regex` crate 1.13.2 with its default features, rustc 1.101, `-C target-cpu=x86-64-v2`, LTO (`tests/rust/bench`). Both use AVX2 when they find it at run time.
+Nothing has been measured on Linux, macOS or ARM.
+
+**In short**, against Rust, both on one core:
+
+- 61 everyday patterns, in batches (`rx_next_batch`): 3.0 times as fast on average (geometric mean), 8 of them 10 times or more, 1 slower.
+- The same with one search after the other (`rx_next`), as Rust does it: 1.9 times; 5 slower.
+- 10 times and more is for simple patterns with frequent matches, such as `\w+`. Where a rare byte or literal leads to the matches, both are about as fast as memory and vectors allow.
+- With 8 threads (`rx_team_find`) dates are found 35 times as fast as by Rust with one. A Rust program could split its text by itself; the crate has no call for it.
+
+**How to read them.** This laptop's clock changes: the same program gives half or twice these numbers at other times. So the two are run in turns and the ratio is the median of
+those pairs, which can differ a little from the quotient of the two speeds beside it. Compare ratios, not speeds, and take 10% for noise. Both programs look at where each match starts.
+
+## Measuring it yourself
+
+```powershell
+.\build.ps1
+.\build\c\bench.exe [part of a case's name, - for all] [milliseconds per measurement]
+.\build\c\cores.exe FILES [ms] [KB]       # rx_team_find with 1 to 16 threads; FILES: see tests\cores.c
+```
+
+With CMake they are `build/cmake/bench` and `build/cmake/cores`. Run them from the project's directory, as `real` reads `tests/testdata`. The Rust side is in `tests/rust/bench`.
+
+## Everyday patterns
+
+61 patterns as people write them, on 4 MB each of an access log, prose with an application's log, JSON, and C source, all generated. MB/s,
+medians of 7 runs in turns; both find the same number of matches. `shape` is what `rx_next_batch` takes the pattern for (see the README); `none`: it goes on as `rx_next` does.
+
+| pattern | text | shape | C, batches | C, `rx_next` | Rust | batches / Rust | `rx_next` / Rust |
+|---|---|---|---:|---:|---:|---:|---:|
+| `\b[A-Z]\w*\b` | prose and app log | word | 2939 | 547 | 122 | 24.0 | 4.5 |
+| `[A-Za-z_]\w*` | C source | word | 2003 | 248 | 126 | 15.9 | 2.0 |
+| `/\*[^*]*\*+(?:[^/*][^*]*\*+)*/` | C source | none | 10462 | 10198 | 660 | 15.9 | 15.5 |
+| `<[^>]+>` | prose and app log | between | 8256 | 3868 | 588 | 13.9 | 6.6 |
+| `\s+` | prose and app log | run | 2063 | 258 | 157 | 13.1 | 1.6 |
+| `(?s)/\*.*?\*/` | C source | chain | 8317 | 10267 | 662 | 12.7 | 15.5 |
+| `\b\w+\b` | prose and app log | run | 1036 | 132 | 90 | 11.4 | 1.5 |
+| `\b\w{5,8}\b` | prose and app log | run | 1789 | 287 | 165 | 11.0 | 1.8 |
+| `\b(?:ERROR\|WARN)\b.*` | prose and app log | phrase | 14630 | 4974 | 1567 | 9.4 | 3.2 |
+| `\[(\w+)-(\d+)\] ([\w.]+): (.*)` | prose and app log | chain | 10988 | 8949 | 1368 | 8.0 | 6.6 |
+| `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}` | prose and app log | chain | 5069 | 756 | 648 | 7.8 | 1.2 |
+| `<(\w+)[^>]*>.*?</\w+>` | prose and app log | none | 4631 | 4663 | 612 | 7.6 | 7.6 |
+| `\b(\w+)\s*=\s*([^;]+);` | C source | chain | 2140 | 410 | 293 | 7.3 | 1.4 |
+| `(?m)^.*ERROR.*$` | prose and app log | none | 5351 | 5354 | 740 | 7.2 | 7.2 |
+| `"(?:GET\|POST\|PUT\|DELETE) [^ "]+` | access log | phrase | 6213 | 1939 | 1003 | 6.2 | 1.9 |
+| `\b0[xX][0-9a-fA-F]+\b` | C source | phrase | 29895 | 6310 | 5730 | 5.2 | 1.1 |
+| `href="([^"]*)"` | prose and app log | phrase | 12921 | 8037 | 2800 | 4.7 | 2.9 |
+| `\b(?:true\|false\|null)\b` | JSON | words | 8397 | 2691 | 1852 | 4.6 | 1.4 |
+| `\d{2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2}` | access log | fixed | 4237 | 717 | 967 | 4.4 | 0.7 |
+| `https?://[^\s"]+` | prose and app log | phrase | 5860 | 3960 | 1371 | 4.3 | 2.9 |
+| `[^.!?\s][^.!?]*[.!?]` | prose and app log | none | 779 | 788 | 181 | 4.3 | 4.3 |
+| `->\w+` | C source | phrase | 8711 | 3463 | 2041 | 4.2 | 1.7 |
+| `"(\w+)":\s*"([^"]*)"` | JSON | chain | 1605 | 659 | 419 | 3.8 | 1.6 |
+| `(?m)^\S+` | access log | none | 2180 | 2211 | 595 | 3.7 | 3.7 |
+| `\d{1,2}/\d{1,2}/\d{4}` | prose and app log | chain | 3780 | 889 | 1048 | 3.6 | 0.8 |
+| `\b(?:if\|for\|while\|switch)\s*\(` | C source | phrase | 5753 | 1327 | 1790 | 3.2 | 0.7 |
+| `\.(?:png\|html\|js)\b` | access log | words | 8427 | 3402 | 2886 | 2.9 | 1.2 |
+| `\b[\w.-]+@[\w.-]+\.\w{2,4}\b` | prose and app log | none | 4233 | 4224 | 1463 | 2.9 | 2.9 |
+| `(\w+)=(\S+)` | prose and app log | chain | 5228 | 3842 | 1841 | 2.8 | 2.1 |
+| `"(\w+)":\s*(?:"[^"]*"\|[^,}\]]+)` | JSON | none | 727 | 726 | 260 | 2.8 | 2.8 |
+| `(https?)://([^/\s]+)(/[^\s?"]*)?(\?[^\s"]*)?` | prose and app log | none | 3079 | 3087 | 1313 | 2.3 | 2.3 |
+| `(?m)^(\S+) \S+ (\S+) \[([^\]]+)\] "([^"]*)" (\d{3}) (\d+)` | access log | none | 828 | 833 | 361 | 2.3 | 2.3 |
+| `[?&]\w+=[^&\s"]*` | access log | chain | 3803 | 3835 | 1663 | 2.3 | 2.3 |
+| `\b[A-Za-z_]\w*\s*\(` | C source | chain | 1995 | 957 | 876 | 2.3 | 1.1 |
+| `#include\s*[<"]([^>"]+)[>"]` | C source | chain | 43240 | 39606 | 19728 | 2.2 | 2.0 |
+| `"(?:[^"\\]\|\\.)*"` | JSON | none | 539 | 542 | 250 | 2.2 | 2.2 |
+| `-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?` | JSON | none | 789 | 802 | 394 | 2.0 | 2.0 |
+| `(?m)^(?:static )?\w+ \*?(\w+)\(` | C source | none | 1660 | 1684 | 834 | 2.0 | 2.0 |
+| `@[\w.-]+` | prose and app log | word | 5247 | 6979 | 2751 | 1.9 | 2.6 |
+| `(?i)\b(?:mr\|mrs\|ms)\. [a-z]+` | prose and app log | phrase | 7816 | 4463 | 4114 | 1.9 | 1.1 |
+| `" [45]\d\d ` | access log | fixed | 4694 | 2499 | 2564 | 1.8 | 1.0 |
+| `\b(?:\d{1,3}\.){3}\d{1,3}\b` | access log | chain | 1117 | 673 | 625 | 1.8 | 1.1 |
+| `-?\d+(?:\.\d+)?%?` | prose and app log | none | 432 | 438 | 248 | 1.8 | 1.8 |
+| `\d+(?:\.\d+)?` | prose and app log | none | 435 | 439 | 248 | 1.8 | 1.7 |
+| `\$\d+(?:\.\d{2})?` | prose and app log | none | 12752 | 12543 | 8632 | 1.5 | 1.5 |
+| `\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}` | access log | chain | 1179 | 921 | 851 | 1.4 | 1.1 |
+| `[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}` | prose and app log | chain | 5271 | 4539 | 3878 | 1.4 | 1.2 |
+| `#\w+` | prose and app log | word | 5314 | 7413 | 4034 | 1.3 | 1.9 |
+| `#[0-9a-fA-F]{6}\b` | prose and app log | fixed | 7782 | 7944 | 5909 | 1.3 | 1.4 |
+| ` {2,}` | prose and app log | run | 13847 | 12993 | 11351 | 1.2 | 1.1 |
+| `(?:\+\d{1,2} )?\(?\d{3}\)?[ -]?\d{3}-\d{4}` | prose and app log | none | 849 | 846 | 728 | 1.2 | 1.2 |
+| `(?m)\s+$` | prose and app log | none | 890 | 898 | 766 | 1.2 | 1.2 |
+| `(?:(?:25[0-5]\|2[0-4]\d\|1?\d?\d)\.){3}(?:25[0-5]\|2[0-4]\d\|1?\d?\d)` | access log | none | 686 | 687 | 610 | 1.1 | 1.1 |
+| `\d{1,2}:\d{2}(?::\d{2})?` | prose and app log | none | 3685 | 3574 | 3313 | 1.1 | 1.1 |
+| `\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?` | prose and app log | none | 1428 | 1435 | 1274 | 1.1 | 1.1 |
+| `"(\w+) ([^ "]+) HTTP/[\d.]+" (\d{3}) (\d+)` | access log | chain | 898 | 897 | 809 | 1.1 | 1.1 |
+| `\d{1,3}(?:,\d{3})+` | prose and app log | none | 10766 | 10796 | 9874 | 1.1 | 1.1 |
+| `(?m)^\s*#\s*\w+` | C source | none | 20203 | 20262 | 18260 | 1.1 | 1.1 |
+| `v?\d+\.\d+\.\d+` | prose and app log | none | 1244 | 1256 | 1146 | 1.1 | 1.1 |
+| `//.*` | C source | phrase | 41445 | 47393 | 40919 | 1.0 | 1.2 |
+| `TODO\|FIXME\|XXX` | C source | words | 15380 | 15598 | 20631 | 0.7 | 0.8 |
+
+The 38 with a shape are 3.7 times as fast as Rust on average, the 23 without 2.2 times. Those have optional or repeated parts (numbers, times, phone numbers), `^` and `$` at line ends, or runs as
+alternatives. The one that is slower looks for three words that do not occur. For a few, batches are slower than `rx_next`: `#\w+`, `@[\w.-]+`, `(?s)/\*.*?\*/`.
+
+When this was first measured, before patterns with `\b`, calls and assignments had shapes, the average was 2.5.
+
+## One search after the other
+
+`bench.exe` on 4 MB of text: log-like, unless the name says otherwise. `quoted` and `braces` are on JSON, `real` on the files of `tests/testdata`, and `lines` asks of every log line by
+itself whether it matches, or which of a set do; finding the lines is not timed. MB/s are the best of 7 runs.
+
+| case | C, MB/s | Rust, MB/s | C / Rust |
+|---|---:|---:|---:|
+| literal, absent | 48601 | 41000 | 1.23 |
+| literal, common | 6308 | 6201 | 1.01 |
+| scan, no match | 57773 | 58335 | 0.99 |
+| words, ascii | 291 | 118 | 2.46 |
+| words, unicode class | 230 | 99 | 2.33 |
+| words, unicode text | 210 | 104 | 2.02 |
+| lines, set of words | 550 | 284 | 1.96 |
+| alternation | 1428 | 1030 | 1.40 |
+| alternation, 40 | 1687 | 1263 | 1.33 |
+| suffix | 711 | 629 | 1.13 |
+| ignore case | 2725 | 1569 | 1.73 |
+| email | 26068 | 23341 | 1.11 |
+| email, pike vm | 39 | 33 | 1.19 |
+| word boundary | 3708 | 2783 | 1.34 |
+| date, spans | 1559 | 1096 | 1.44 |
+| date, captures | 813 | 722 | 1.15 |
+| quoted | 652 | 287 | 2.26 |
+| quoted, captures | 3515 | 1479 | 2.39 |
+| braces | 1804 | 365 | 4.91 |
+| rest of line | 3323 | 932 | 3.57 |
+| real, identifiers | 294 | 142 | 2.08 |
+| real, strings | 4033 | 536 | 7.46 |
+| real, comments | 6134 | 1207 | 5.03 |
+| real, assignments | 581 | 494 | 1.18 |
+| real, literal | 10977 | 9638 | 1.12 |
+| lines, unanchored | 2742 | 1659 | 1.69 |
+| lines, anchored | 4137 | 2751 | 1.51 |
+| lines, literal | 5561 | 3777 | 1.44 |
+| lines, set of 8 | 478 | 244 | 1.93 |
+| lines, set, rare | 2751 | 992 | 2.78 |
+| pairs, captures | 318 | 103 | 3.07 |
+| fields, captures | 410 | 373 | 1.11 |
+
+## Many matches at once
+
+Batches of 256 with `rx_next_batch` against `find_iter` of the crate, which has no batches; MB/s on one core:
+
+| case | pattern | C | Rust | C / Rust | C / Rust, SSE only |
+|---|---|---:|---:|---:|---:|
+| batch, words ascii | `(?-u)[a-z]+` | 2096 | 113 | 18.9 | 13.5 |
+| batch, \w+ | `\w+` | 1939 | 93 | 20.9 | 13.7 |
+| batch, \w+ on unicode | `\w+` | 930 | 99 | 9.2 | 7.5 |
+| batch, identifiers | `[A-Za-z_][A-Za-z0-9_]*` | 2313 | 131 | 17.5 | 11.1 |
+| batch, quoted | `"[^"]*"` | 3404 | 278 | 12.2 | 6.8 |
+| batch, strings | `'[^']*'` | 9032 | 511 | 17.5 | 7.4 |
+| batch, braces | `\{[^{}]*\}` | 4638 | 355 | 13.0 | 4.7 |
+| batch, dates | `\d{4}-\d{2}-\d{2}` | 6237 | 1044 | 6.0 | 2.1 |
+| batch, hex | `[0-9a-f]{8}` | 14523 | 759 | 19.1 | 4.7 |
+| batch, pairs, captures | `([a-z]+) ([a-z]+)` | 1412 | 97 | 14.7 | 10.2 |
+| batch, key.value | `\w+\.\w+` | 12874 | 4335 | 3.0 | 1.0 |
+| batch, \w{5,30} | `\w{5,30}` | 2391 | 171 | 13.9 | 9.1 |
+| batch, \w{5,} unicode | `\w{5,30}` | 836 | 185 | 4.6 | 3.9 |
+| batch, [a-z]{4,} | `[a-z]{4,}` | 3208 | 136 | 23.1 | 15.2 |
+| batch, Capitals | `[A-Z][a-z]+` | 3655 | 354 | 10.2 | 5.8 |
+| batch, quoted \w+ | `"\w+"` | 2320 | 710 | 3.3 | 2.0 |
+| batch, \w\d | `\w\d` | 4401 | 286 | 15.7 | 7.6 |
+| batch, connection | `connection` | 10678 | 7287 | 1.5 | 1.2 |
+| batch, real word | `matches`, in real files | 13788 | 10278 | 1.3 | 1.0 |
+| batch, 4 words | `timeout\|warning\|error\|failed` | 5062 | 1179 | 4.3 | 3.3 |
+| batch, 3 bounded | `\b(?:timeout\|error\|in)\b` | 1676 | 532 | 3.2 | 2.8 |
+| batch, (?i)session | `(?i)session` | 9860 | 1661 | 5.9 | 4.9 |
+| batch, (?i) unicode | `(?i)session` | 9513 | 2549 | 3.7 | 2.5 |
+| batch, \berror\b | `\berror\b` | 9537 | 3213 | 3.0 | 2.4 |
+| batch, errors? | `errors?` | 8165 | 3379 | 2.4 | 1.7 |
+| batch, [ab] | `[ab]` | 4143 | 2226 | 1.9 | 1.5 |
+| batch, absent | `Sherlock Holmes` | 49345 | 40960 | 1.2 | 0.9 |
+| phrase, error \w+ | `error \w+` | 7875 | 2458 | 3.2 | 2.9 |
+| phrase, 3 words \w+ | `(?:error\|warning\|failed) \w+` | 3606 | 622 | 5.8 | 5.0 |
+| phrase, (?i)error \w+ | `(?i)error \w+` | 8271 | 1527 | 5.4 | 4.8 |
+| phrase, (?i)session \w+ | `(?i)session \w+` | 7680 | 1359 | 5.7 | 5.1 |
+| phrase, error.* | `error.*` | 7387 | 990 | 7.5 | 6.1 |
+| phrase, 2026-\d+ | `2026-\d+` | 6910 | 1374 | 5.0 | 4.4 |
+| phrase, name | `"name": "[^"]*"` | 9186 | 2531 | 3.6 | 3.2 |
+| phrase, id | `"id": \d+` | 11432 | 3847 | 3.0 | 2.5 |
+| phrase, https | `https://[^"]*` | 10153 | 1961 | 5.2 | 4.4 |
+| phrase, text | `"text": "[^"]*"` | 3307 | 562 | 5.9 | 5.2 |
+| phrase, error \w+ on unicode | `error \w+` | 8271 | 3710 | 2.2 | 2.0 |
+| phrase, error.* on unicode | `error.*` | 5165 | 1292 | 4.0 | 3.7 |
+| phrase, name = \S+ | `name = \S+`, in real files | 13248 | 1439 | 9.2 | 7.1 |
+| phrase, absent | `Sherlock \w+` | 51718 | 40682 | 1.3 | 0.9 |
+| chain, error (\w+) (\w+), groups | `error (\w+) (\w+)` | 4804 | 1196 | 4.0 | 3.8 |
+| chain, 3 words [a-z]{5,} | `(?:error\|warning\|failed) [a-z]{5,}` | 2435 | 769 | 3.2 | 3.0 |
+| chain, id, name, groups | `"id": (\d+), "name": "([^"]*)"` | 6285 | 1158 | 5.4 | 4.7 |
+| chain, url | `"url": "https://[^"]*", "tags"` | 8097 | 1776 | 4.6 | 3.7 |
+| chain, email, groups | `(\w+)@(\w+)\.com` | 34183 | 14305 | 2.4 | 2.0 |
+| chain, date \w+, groups | `(\d{4})-(\d{2})-(\d{2}) (\w+)` | 1480 | 454 | 3.3 | 2.8 |
+| chain, call | `\w+\(\w+\)`, in real files | 9504 | 768 | 12.4 | 8.2 |
+| chain, error on unicode, groups | `error (\w+) (\w+)` | 4688 | 1842 | 2.5 | 2.3 |
+| chain, absent | `Sherlock \w+ [a-z]+` | 52825 | 37349 | 1.4 | 1.0 |
+| gap, absent | `error.*kangaroo` | 43828 | 2015 | 21.1 | 13.8 |
+| gap, name, url | `"name".*?"url": "https://[^"]*"` | 1546 | 288 | 5.9 | 5.0 |
+| gap, name = .*word | `name = .*word`, in real files | 12424 | 2827 | 4.4 | 3.1 |
+| gap, date .*timeout | `\d{4}-\d{2}-\d{2} .*timeout` | 970 | 301 | 3.2 | 2.5 |
+| gap, (?i) | `(?i)error.*timeout` | 2740 | 1061 | 2.5 | 1.9 |
+| gap, name, text | `"name": ".*?", "text"` | 2330 | 1232 | 2.0 | 1.3 |
+| gap, error.*timeout | `error.*timeout` | 2637 | 1383 | 1.7 | 1.5 |
+| gap, error.*?timeout | `error.*?timeout` | 2565 | 1624 | 1.6 | 1.2 |
+| gap, 3 words | `error.*cache.*peer` | 2462 | 1878 | 1.2 | 0.9 |
+| last, 2 \w+ absent | `(\w+) (\w+) kangaroo` | 41040 | 578 | 71.8 | 48.4 |
+| last, \d+ \w+ error | `\d+ \w+ error` | 2525 | 559 | 4.5 | 3.1 |
+| last, json url | `"\w+": "\w+", "url"` | 4434 | 1458 | 3.0 | 1.6 |
+| last, date error | `\d{4}-\d{2}-\d{2} error` | 2826 | 1041 | 2.8 | 2.1 |
+| last, 2 \w+ error | `(\w+) (\w+) error`, frequent | 1980 | 437 | 4.8 | 1.8 |
+| last, date absent | `\d{4}-\d{2}-\d{2} kangaroo` | 40564 | 28669 | 1.5 | 1.0 |
+| last, 3 \w+ error | `(\w+) (\w+) (\w+) error`, frequent | 1985 | 460 | 4.3 | 2.3 |
+| last, call sizeof | `\w+\(\w+, sizeof`, in real files | 29392 | 28611 | 1.1 | 0.7 |
+| masks, \w+ \d+ | `\w+ \d+`, absent | 5478 | 562 | 9.4 | 3.8 |
+| masks, 2 \w+ and ( | `(\w+) (\w+)\(`, absent, in real files | 4115 | 565 | 7.5 | 3.3 |
+| masks, 3 \w+ | `(\w+) (\w+) (\w+)` | 414 | 139 | 2.8 | 2.5 |
+| masks, unicode | `(\w+) (\w+) error`, frequent | 811 | 500 | 1.7 | 1.2 |
+| masks, json number | `"(\w+)": (\d+)` | 1017 | 1135 | 1.1 | 0.7 |
+| bound, \b\w+\b | `\b\w+\b` | 1216 | 95 | 13.0 | 9.7 |
+| bound, \b\w{5,8} | `\b\w{5,8}\b` | 1854 | 186 | 10.0 | 6.9 |
+| bound, \b[A-Z] | `\b[A-Z]\w*\b`, in real files | 3683 | 99 | 40.2 | 19.0 |
+| bound, hex | `\b0[xX][0-9a-fA-F]+\b`, in real files | 41040 | 24658 | 1.7 | 1.2 |
+| bound, error.* | `\b(?:error\|failed)\b.*` | 3054 | 348 | 8.1 | 6.2 |
+| bound, 2 spaces | ` {2,}`, in real files | 14826 | 9038 | 1.6 | 0.7 |
+| call, [A-Za-z_] | `[A-Za-z_]\w*\s*\(`, in real files | 9239 | 4975 | 1.9 | 1.7 |
+| call, 2 words | `(\w+)\s+(\w+)\s*\(`, in real files | 8987 | 3484 | 2.6 | 2.2 |
+| call, x = | `\b(\w+)\s*=`, in real files | 933 | 500 | 1.8 | 1.9 |
+| call, type x = ...; | `(\w+)\s+(\w+)\s*=\s*([^;\n]+);`, hardly any `;` | 42367 | 44573 | 1.0 | 0.8 |
+| call, x = to \n | `(\w+)\s*=\s*([^;\n]+)`, in real files | 532 | 223 | 2.4 | 2.4 |
+| call, in a log | `(\w+)\s*\(`, hardly any | 46142 | 43330 | 1.0 | 0.9 |
+| call, word error | `\w+\s+error`, in real files, hardly any | 31799 | 26412 | 1.3 | 0.9 |
+| list, 20 words | 20 frequent words | 1427 | 63 | 17.2 | 15.2 |
+| list, 10 words | 10 frequent words | 1977 | 258 | 6.1 | 5.4 |
+| list, \b 12 | `\b(?:12 words)\b` | 1402 | 113 | 10.0 | 9.3 |
+| list, (?i) 12 | `(?i)` and 12 words | 1395 | 167 | 9.6 | 9.1 |
+| list, 12 on unicode | 12 words | 2434 | 232 | 10.9 | 8.8 |
+| list, 12 \w+ | `(?:12 words) \w+` | 939 | 120 | 7.6 | 6.2 |
+| list, json fields | `"(?:id\|name\|...)": `, 10 names | 4282 | 634 | 6.3 | 4.9 |
+| list, 49 names, 1 | 49 names that do not occur, and `timeout` | 5471 | 871 | 6.7 | 4.7 |
+| list, C words | 15 words, in real files | 1300 | 612 | 2.3 | 2.0 |
+| list, 50 absent | 50 names | 12505 | 9206 | 1.4 | 0.7 |
+| list, codes, absent | `E1001\|E1002\|...`, 20 | 47340 | 47340 | 1.0 | 0.9 |
+| list, 10 absent | 10 names | 12494 | 15558 | 0.8 | 0.4 |
+| batch, email, no shape | `[a-z0-9.]+@[a-z0-9.]+\.[a-z]{2,4}` | 22502 | 22562 | 1.0 | 0.9 |
+
+The rows `gap`, `last`, `masks`, `bound`, `call` and `list` were measured later than the others, with the laptop running more slowly.
+
+What the shapes brought, against the version before each:
+
+- **`fixed`**: code without inner loops for up to two classes, and four masks at a time in an AVX2 register: dates 1.7 and hex 2.3 times as fast; with SSE, dates gained 8% and hex lost 9%. `\w\d` on Cyrillic text is as fast as with `rx_next`,
+  or up to 12% slower (`a.c`). A rare first letter, as in `x[a-z]+`, was slower than with `rx_next` in one case (0.76).
+- **`words`**: no faster than before where the words do not occur. Lists of 10 to 20 words that do not occur are where Rust is still ahead. U+017F and U+212A, which `(?i)` lets `s` and `k` be, cost those patterns 5 to 9%.
+- **`chain`**: `phrase` lost about 3% when it was added, and `error (\w+) (\w+)` and `"id": \d+, "name": "[^"]*"` about 6% with the word lists.
+- **Gaps**: slower than before are `"name": ".*?", "text"` (0.8), `\[.*\]` (0.9), and `error.*timeout\d` in a text full of `error timeout ` without a digit (0.6, and 0.7 of Rust). The worst made-up cases, where something could match at
+  nearly every byte and never does, run at about 10 MB/s.
+- **The longest word first**: about 70 times Rust if a last word does not occur. Looking for it from the start made `\w+: \w+ timeout` 12 times slower, so it begins after 16 failed attempts. `"id": \d+, "name": "[^"]*"` lost 6 to 8%.
+- **Bit masks for chains**: 3.5 times for `(\w+) (\w+) error`, 7.5 for `\w+ \d+` that does not occur, 1.4 for `(\w+) (\w+) (\w+)`, 1.3 for JSON; `error (\w+) (\w+)` lost 5 to 7%. With SSE 1.7 to 3 for the first two, but
+  `"(\w+)": (\d+)` runs at 0.7 to 0.9 of what it did.
+- **`\b`**: 4 to 13 times, and ` {2,}` 3.8 times, which had been slower than Rust. Looking at `\b` for each match in a function that was inlined cost chains 5 to 8%, so it is not.
+- **Calls and assignments**: with 21 such patterns on other texts than the table's, 2.6 times as fast as Rust on average, before 1.4; on C source 1.2 to 6.8 times as fast as before, on logs 0.9 to 1.6. Without the jump to a second byte that a match
+  needs, a text with many `=` and hardly any `;` was 20 times slower.
+
+Batches of fewer than 64 are slower than `rx_next`. In a program that also uses `rx_next_batch`, calls that were there before lose up to 2-4% on short matches, with link-time optimization; `email` and `real, literal` lost 8-9%. When dates got
+faster in batches, `date, spans` and `date, captures` with `rx_next` lost 11-13%, though their functions were compiled to the same size and only moved; with the next change they were back. `-falign-loops=32` also brought
+them back, but cost `quoted, captures` 12%, so it is not used.
+
+Tried, and slower: 256 bytes at a time for lists of absent words; writing one or two dates without a branch on how many there are.
+
+## Several cores
+
+MB/s of `rx_team_find` on 64 MB of text by number of threads, medians of 5 rounds in turns. Rust runs on one core here:
+
+| pattern | Rust, 1 thread | 1 | 4 | 8 | 16 | 8, all into one array | 8 threads / Rust |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `\d{4}-\d{2}-\d{2}` | 1104 | 6272 | 22746 | 38498 | 48503 | 31484 | 34.9 |
+| `\w+` | 110 | 2001 | 7610 | 12751 | 13984 | 5986 | 115.9 |
+| `[A-Za-z_][A-Za-z0-9_]*` | 153 | 2352 | 8798 | 14688 | 18444 | 8877 | 96.0 |
+| `"[^"]*"` | 421 | 3460 | 6785 | 12015 | 14625 | 11242 | 28.5 |
+| `"\w+"` | 755 | 2272 | 9010 | 15023 | 23023 | 14596 | 19.9 |
+| `\{[^{}]*\}` | 369 | 4546 | 18010 | 30236 | 40647 | 29937 | 81.9 |
+| `[0-9a-f]{8}` | 768 | 10516 | 35858 | 53092 | 57599 | 53126 | 69.1 |
+| `\w+\.\w+` | 4073 | 10282 | 33953 | 50740 | 56418 | 50209 | 12.5 |
+| `connection` | 5716 | 8092 | 28678 | 47447 | 58780 | 42925 | 8.3 |
+| `(?i)session` | 1561 | 7439 | 27492 | 44523 | 55102 | 40393 | 28.5 |
+| `timeout\|warning\|error\|failed` | 1113 | 4175 | 15823 | 27049 | 37281 | 23803 | 24.3 |
+| `\berror\b` | 2862 | 7177 | 26786 | 44790 | 55457 | 40684 | 15.6 |
+| `error \w+` | 2091 | 6579 | 18797 | 33452 | 52585 | 32479 | 16.0 |
+| `error.*` | 920 | 5860 | 18143 | 32136 | 51409 | 31040 | 34.9 |
+| `"name": "[^"]*"` | 2185 | 7379 | 21362 | 37173 | 55683 | 35818 | 17.0 |
+
+What limits it is the memory for the fast ones, and that 16 threads share 8 cores. Short texts gain little: at 64 KB 8 threads are about 1.2 times as fast as one and 16 no faster; at 256 KB 8 are about 3 times as fast.
+`error (\w+) (\w+)` with 8 threads is about 5.8 times as fast as with one, and 17 times as fast as Rust with one.
+
+## Compiling, first search and memory
+
+Compiling, in us, the best of 6000: `hello` 1.1 (Rust 2.6), `\d+` 7 (40), `(?i)session` 18 (114), `\w+` 27 (238),
+`(\d{4})-(\d{2})-(\d{2})` 40 (260), `\p{L}+` 61 (211), `[\w.-]+@[\w.-]+` 89 (590). The part of `\w` that is not ASCII comes as
+ready-made states (`word_tables.c`, 15 KB), and a Unicode class that a pattern has several times is built once and then copied.
+Other large classes, such as `\p{L}`, are built from their ranges each time.
+
+First search with a new cache, and memory in KB of the regex and of its cache after 4 MB of text (Rust in brackets): `hello` 0.35 us (0.24),
+13 and 2 (3 and 0); `\d+` 1.5 us (7.7), 13 and 28 (11 and 13); `\w+` 2.1 us (31), 91 and 83 (60 and 48);
+`[\w.-]+@[\w.-]+` 13 us (40), 236 and 188 (154 and 105); `(\d{4})-(\d{2})-(\d{2})` 4 us (12), 284 and 109 (267 and 53). Caches grow with
+what the text asks for; before, they took 4 to 7 MB of address space at once. The price is that the table of the lazy DFA can move,
+so searches look it up again after each new state; on very short matches that seems to cost up to 4%.
+
+Working small DFAs out in full (`RX_FULL_DFA`) was no faster than the lazy DFA, and took longer to compile. `RX_SHRINK` took 6 to 10 times less time than upstream's `shrink`, measured with large classes.
+
+## Large sets and hard patterns
+
+10 to 3000 patterns, alternations, and counted repeats were compared too. Sets were at least 1.5 times as fast as in Rust, mostly 2 to 12. The cache of a set of 3000 went from 3-4 GB to 4 MB when a row of the Pike VM got the slots of one
+pattern only. With `rx_next`, Rust is ahead on a plain alternation of 10 words (3610 MB/s, here 3086); with `rx_next_batch` it is not if they occur.
+
+100 patterns like `a.*b` went from 4 to about 125 MB/s when they were split into groups with a DFA each, 1000 from 0.2 to about 50 (Rust 2.5 and 0.2), once the states are known; the first pass over a text is slower, and
+became up to 3.7 times as fast by working out once what each byte leads to from all starts. Where even groups of one pattern need very many states, it is 0.4-0.6 MB/s, still faster than the Pike VM.
+
+Unicode `\b` next to characters that are not ASCII: text in Cyrillic or Chinese went from 17-39 to 91-195 MB/s with patterns that match most words. The price: `\berror\b` on ASCII text is about 9% slower.
+
+## What made the engines faster
+
+1. **`rx_dfa_fwd` / `rx_dfa_rev` scan loops.** Each byte waits for the load before it, so what counts is that nothing else is in
+   that chain. gcc added state and class before every load; `rx_follow` adds the class to the table's address instead, which
+   needs no waiting (6 cycles a byte became 5: up to 1.17 times as fast, the full DFA up to 1.33). Little is left to win by hand.
+   Runs of one match state do not wait for each lookup at all.
+   Since then two things were added, also in C. States that at most three bytes lead out of (and perhaps all that are not
+   ASCII), as in `"[^"]*"`, are left by a SIMD search, and no more once that turns out to win only a few bytes at a time.
+   And `rx_dfa_hop` tries the places a match can start at, so that there is no need to go back for the start; it looks
+   at 64 bytes in vain at most per search, then the two passes take over. It keeps account of what that wins and costs, and
+   pauses when it does not pay: up to twice as fast on `(?i)` with 10 words, 1.2 times on `\w{5,30}\s`.
+2. **Short texts**: `rx_is_match` has a scan of its own, `rx_dfa_has`, that keeps no positions.
+   **Sets** skip to the literals that matches start with if every pattern has some, which pays when hits are rare; when they are
+   frequent, most of the time goes into starting again after each.
+3. **Skipping** looks at 16 bytes in place before it calls the search with wider vectors, so short skips pay too (`quoted`: 1.5
+   times as fast). The same change to the table address made no difference to the one-pass DFA, and was dropped there.
+4. **Captures**: `rx_onepass_hop` finds the match and its groups in one pass, when a prefilter leads to the start or it is
+   near; otherwise the DFA goes first, which measured faster, probably as the groups can then be placed while the next match is already being looked for. Having the
+   match entries in the rows of the one-pass table was tried and dropped: one more cache line for every state.
+
+## Tried and dropped
+
+**Tuning by hand** (pipeline stage 2), 2026-12-25. As assembly files, and so without link-time optimization, `dfa`, `regex` and `prefilter`
+lose up to 6-13% on some benchmarks; `captures` loses nothing. Its baseline showed calls of `memset` and `memcpy` for two or four slots, and a lookup per byte to
+find that there are no assertions; both were fixed in the C (pairs 1.24, quoted captures 1.19 times as fast). What was left, a reload of the
+table's address for each byte and a load done twice, was then taken out by hand: no difference in two runs of 9 rounds, so that was dropped.
+
+**Compiler options**: a profile-guided build (up to 1.2 times as fast where matches are literals, nothing much elsewhere; a
+shorter path for literals in C gave more) and `-O3` (up to 1.2 on some, a little slower on others; measured before
+the changes above). An iterator that remembers hits of the last vector was not written: what it was for is mostly gained.
+
+## After the port to Linux and macOS
+
+The vector code went behind a layer for several processors. On Windows gcc makes the same instructions of it as before in all but two files, where a few differ. All rows of `bench.exe` against the version before, in turns:
+1.01 on average, with the old program against a copy of itself at 0.98; so no difference.
