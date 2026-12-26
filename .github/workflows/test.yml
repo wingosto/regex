@@ -37,6 +37,9 @@ jobs:
       - name: Install Ninja
         if: runner.os == 'Windows'
         run: choco install ninja -y --no-progress
+      - name: Allow more mappings         # tests/guard.c needs two for each allocation
+        if: runner.os == 'Linux' && contains(matrix.options, 'RX_GUARD')
+        run: sudo sysctl -w vm.max_map_count=1000000
       - name: Build
         shell: bash
         run: |                          # what went wrong is also shown to those who are not signed in

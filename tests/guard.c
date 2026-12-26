@@ -1,7 +1,8 @@
 /* A memory checker that needs nothing from the compiler, as MinGW has no AddressSanitizer (build.ps1 -Guard, cmake -DRX_GUARD=ON): every
  * allocation ends where an inaccessible page begins, new memory is filled with garbage, and freed memory can no
  * longer be touched. So reading or writing past an end, or after a free, stops the program there and
- * then, with the address to give to addr2line. Writing before a block is only noticed on free. */
+ * then, with the address to give to addr2line. Writing before a block is only noticed on free.
+ * Linux allows a process 65530 mappings, and each allocation needs two: the tests need more (sysctl vm.max_map_count=1000000). */
 #if defined __linux__ && !defined _GNU_SOURCE
 #define _GNU_SOURCE
 #elif defined __APPLE__ && !defined _DARWIN_C_SOURCE

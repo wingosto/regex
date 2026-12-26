@@ -35,7 +35,7 @@ if ($Guard) {
     & gcc @flags -O2 -g -c tests\guard.c -o "$out\guard.o"
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     $guardobj = @("$out\guard.o")
-    $flags += @('-g', '-include', 'tests\guard.h')
+    $flags += @('-g', '-fstack-protector-strong', '-include', 'tests\guard.h')      # and arrays on the stack
 }
 
 $modules = @('unicode_tables', 'word_tables', 'unicode', 'parse', 'syntax', 'literal', 'nfa', 'prefilter', 'batch', 'pikevm',

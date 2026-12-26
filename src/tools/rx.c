@@ -135,11 +135,12 @@ static int run(int argc, char **argv)
         rx_buf b = {0};
         if (!rx_replace(re, c, hay, len, 0, with, strlen(with), true, &b)) { fputs("rx: out of memory\n", stderr); return 2; }
         fwrite(b.ptr, 1, b.len, stdout);
-        return 0;
+        free(b.ptr);
+        n = 1;
     }
     rx_iter it = rx_iter_of(hay, len);
     rx_match m;
-    while (caps ? rx_next_captures(re, c, &it, &m, g, ng) : rx_next(re, c, &it, &m)) {
+    while (!with && (caps ? rx_next_captures(re, c, &it, &m, g, ng) : rx_next(re, c, &it, &m))) {
         n++;
         if (count) continue;
         printf("%zu..%zu\t%.*s\n", m.start, m.end, (int)(m.end - m.start), hay + m.start);
@@ -151,7 +152,12 @@ static int run(int argc, char **argv)
             else printf(": %zu..%zu\t%.*s\n", g[k].start, g[k].end, (int)(g[k].end - g[k].start), hay + g[k].start);
         }
     }
-    if (count) printf("%zu\n", n);
+    if (count && !with) printf("%zu\n", n);
+    free(g);
+    free(hay);
+    rx_cache_free(c);
+    rx_free(re);
+    if (path) fclose(f);
     return n ? 0 : 1;
 }
 

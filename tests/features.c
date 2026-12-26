@@ -198,7 +198,8 @@ static size_t all_matches(const rx_regex *re, rx_cache *c, const char *hay, size
     rx_match m;
     rx_span g[4];
     for (rx_iter it = rx_iter_of(hay, n); rx_next_captures(re, c, &it, &m, g, 4);) h = h * 1000003 + m.start * 31 + m.end * 7 + g[1].start * 5 + g[2].end + m.pattern;
-    uint8_t w[8];
+    uint8_t w[16];                      /* one for each pattern of a set */
+    if (rx_pattern_count(re) > sizeof w) { puts("all_matches: too many patterns"); exit(2); }
     const rx_input in = rx_input_of(hay, n);
     h = h * 31 + rx_which(re, c, &in, w);
     return h * 2 + rx_is_match(re, c, hay, n);

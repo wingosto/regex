@@ -64,7 +64,7 @@ if(RX_GUARD)
   add_library(rx_guard OBJECT tests/guard.c)
   target_link_libraries(rx_guard PRIVATE rx_flags)
   target_sources(rx PRIVATE $<TARGET_OBJECTS:rx_guard>)
-  target_compile_options(rx_flags INTERFACE $<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,rx_guard>>:SHELL:-g$<SEMICOLON>SHELL:-include$<SEMICOLON>${CMAKE_CURRENT_SOURCE_DIR}/tests/guard.h>)
+  target_compile_options(rx_flags INTERFACE -fstack-protector-strong $<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,rx_guard>>:SHELL:-g$<SEMICOLON>SHELL:-include$<SEMICOLON>${CMAKE_CURRENT_SOURCE_DIR}/tests/guard.h>)
 endif()
 target_link_libraries(rx PRIVATE $<BUILD_INTERFACE:rx_flags>)
 
