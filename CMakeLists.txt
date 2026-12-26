@@ -45,6 +45,7 @@ target_compile_features(rx_flags INTERFACE c_std_17)
 target_compile_options(rx_flags INTERFACE $<$<CONFIG:Release>:-O2>)       # after the -O3 of CMake: what everything was measured with
 target_compile_options(rx_flags INTERFACE -fno-math-errno -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wcast-qual -Wundef
   $<$<C_COMPILER_ID:Clang,AppleClang>:-Wno-string-conversion -Wno-pass-failed>
+  $<$<C_COMPILER_ID:AppleClang>:-Wno-deprecated-declarations>      # sprintf in the tests
   $<$<AND:$<C_COMPILER_ID:GNU>,$<VERSION_LESS:$<C_COMPILER_VERSION>,16>>:-Wno-clobbered>      # sees things around setjmp that are not there
   $<$<BOOL:${RX_WERROR}>:-Werror>)
 # A universal binary for macOS is compiled for both processors at once: there -Xarch_x86_64 keeps the option from the other one.
