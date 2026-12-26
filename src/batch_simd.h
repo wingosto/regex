@@ -90,7 +90,7 @@ static ALWAYS size_t NAME(runs)(const rx_batch *restrict q, const uint8_t *restr
     const uint32_t shrink = counts ? q->min - 1 : 0;
     size_t ns = 0, ne = 0;
     uint64_t carry = 0, over = 0, reach = 0, old[6] = {0};      /* reach: the last byte was a first one, or in what follows it */
-    uint32_t idle = 0;
+    uint32_t idle = 0, wait = IDLE;
     for (; at < end && ne < want && ns + slack <= cap; at += 64) {
         BLOCK;
         uint64_t in = (mode == MODE_LONG && q->sure < 0x80 ? NAME(is)(x, q->sure) : NAME(in)(x, q->set[0])) & here, all = 0, f = 0;
@@ -110,9 +110,10 @@ static ALWAYS size_t NAME(runs)(const rx_batch *restrict q, const uint8_t *restr
         }
         if (!(in | all | carry)) {
             if (counts) memset(old, 0, sizeof old);
-            if (q->sure < 0x80 && ++idle >= IDLE) {
+            if (q->sure < 0x80 && ++idle >= wait) {
                 const size_t to = next_byte(hay, at + 64, end, q->sure);
                 if (to == RX_NONE) return ne;
+                wait = to - at > 64 ? 1 : IDLE;         /* the next one can be as far away */
                 idle = 0;
                 over = 0;
                 at = to - 64;
@@ -202,7 +203,7 @@ static ALWAYS size_t NAME(between)(const rx_batch *restrict q, const uint8_t *re
     size_t n = 0, open = RX_NONE;
     const size_t least = q->min + (size_t)2;
     uint64_t over = 0;
-    uint32_t idle = 0;
+    uint32_t idle = 0, wait = IDLE;
     bool was_high = false;
     V prev = SET1(0);
     for (; at < end && n < want && n + SLACK <= cap; at += 64) {
@@ -215,10 +216,11 @@ static ALWAYS size_t NAME(between)(const rx_batch *restrict q, const uint8_t *re
         was_high = high != 0;
         if (open == RX_NONE && !o) {
             over = 0;                           /* that is before anything that can open */
-            if (++idle < IDLE) continue;
+            if (++idle < wait) continue;
             idle = 0;
             const size_t to = next_byte(hay, at + 64, end, q->open);
             if (to == RX_NONE) return n;
+            wait = to - at > 64 ? 1 : IDLE;
             at = to - 64;
             prev = SET1(0);
             was_high = false;
@@ -272,7 +274,7 @@ static ALWAYS size_t NAME(between)(const rx_batch *restrict q, const uint8_t *re
 static ALWAYS size_t NAME(fixed)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len_all, rx_match *restrict m, size_t cap, size_t want, size_t *unsure, uint32_t sets, uint32_t fours)
 {
     size_t n = 0, last = at;
-    uint32_t idle = 0;
+    uint32_t idle = 0, wait = IDLE;
     const size_t len = q->len;
     (void)fours;
 #if W == 32
@@ -315,11 +317,12 @@ static ALWAYS size_t NAME(fixed)(const rx_batch *restrict q, const uint8_t *rest
         }
         if (q->sure < 0x80) {
             if (sure) idle = 0;
-            else if (++idle == IDLE) {
+            else if (++idle >= wait) {
                 const size_t to = next_byte(hay, at + 64, end, q->sure);
                 idle = 0;
                 if (to == RX_NONE) return n;
                 const size_t back = q->high ? 4 * (size_t)q->sure_at : q->sure_at;      /* the most that can be before it in a match */
+                wait = to - at > 128 + back ? 2 : IDLE;       /* not 1: what began in the block before can end in this one */
                 if (to > at + 64 + back) { at = to - back - 64; memset(old, 0, sizeof old); continue; }
             }
         }
@@ -543,7 +546,10 @@ static ALWAYS size_t NAME(steps)(const rx_batch_chain *restrict c, uint32_t firs
     begin[i] = e;
     return e;
 none:
-    while (i-- > first) if (!c->v[i].words && !c->v[i].max) r->failed[i] = true;       /* it went as far as it goes: from there on it is always the same */
+    while (i-- > first) if (!c->v[i].words && !c->v[i].max) {   /* it went as far as it goes: from there on it is always the same */
+        if (gaps && c->v[i].over && begin[i + 1] == begin[i]) continue;         /* but one that was empty has something to give back when it begins earlier */
+        r->failed[i] = true;
+    }
     return RX_NONE;
 }
 
@@ -837,7 +843,10 @@ static __attribute__((noinline)) size_t NAME(masked)(const rx_batch *restrict al
                         while (s < after && (hay[s] & 0xC0) == 0x80) s++;       /* they can begin within a character */
                         s = NAME(run_start)(&all_of, hay, last, s);
                     }
-                    if (s < last) s = last;
+                    if (s <= last) {            /* the last match can have ended within a character: its rest is none */
+                        s = last;
+                        if (v->high != HIGH_BYTES) while (s < after && (hay[s] & 0xC0) == 0x80) s++;
+                    }
                     if (after - s < v->min) goto next;
                 }
                 begin[i] = s;

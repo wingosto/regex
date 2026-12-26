@@ -14,6 +14,7 @@ struct rx_regex {
     rx_nfa   before;                    /* RX_S_REVERSE_INNER: what precedes the literal, reversed */
     rx_onepass one;                     /* n 0: not one-pass, or no groups to find */
     rx_batch batch;                     /* kind 0: rx_next_batch has to go the ordinary way */
+    bool     ahead;                     /* rx_next uses that too: see look_ahead() */
     size_t   reach;                     /* how long a match can be; 0: no limit below LONGEST, or it can be empty */
     size_t   dfa_budget;
     rx_table *tf, *tr;                  /* the full DFA, if it is small */
@@ -22,7 +23,21 @@ struct rx_regex {
 };
 
 typedef struct { rx_dfa *d; uint32_t lo, hi; bool stays; } group;       /* the patterns lo to hi - 1. stays: see divide() */
+/* Matches that rx_next has found before they were asked for; see look_ahead(). They are what comes next for the iterator that has the
+ * same tag and stands at `at`; for any other they are nothing. */
+typedef struct {
+    rx_match *m;                        /* the block they are in, with the groups after the matches */
+    rx_span  *g;
+    size_t    i, n;                     /* the next one, and how many there are */
+    size_t    spans;                    /* groups for each; 0: none were asked for */
+    const uint8_t *hay;
+    size_t    len, end, at;
+    uint64_t  tag;
+    size_t    room, cap, wait;          /* wait: after how many matches of an iterator to begin */
+    size_t    used, wasted, to;         /* how many were asked for, and how much text was searched for others, since wait was last changed; where these end */
+} rx_ahead;
 struct rx_cache {
+    rx_ahead ahead;
     uint8_t masks;                      /* see rx_batch_search */
     size_t near;                        /* rx_next_batch: how much the engines last did where masks could not tell */
     rx_dfa  *fwd, *rev, *set, *before;
@@ -40,7 +55,7 @@ static const char *const batches[BATCH_COUNT] = {"none", "run", "word", "between
 static const char *const strategies[] = {"core", "literal", "reverse anchored", "reverse suffix", "reverse inner"};
 
 enum { GROUP_MIN = 3, FEW_PATTERNS = 128, FEW_GROUPS = 8, FIRST_GROUPS = 16, MAX_GROUPS = 64,      /* measured, but for the maximum: that is for memory */
-       GROUP_SHARE = 2, GROUP_CLEARS = 2, GROUP_BYTES = 20, FIRST_PAUSE = 1 << 18 };
+       RARE_END = 160, GROUP_SHARE = 2, GROUP_CLEARS = 2, GROUP_BYTES = 20, FIRST_PAUSE = 1 << 18 };
 
 /* ---- compile context ------------------------------------------------------------------------ */
 
@@ -313,6 +328,18 @@ static rx_options effective(const rx_options *given)
     return o;
 }
 
+#if RX_BATCH
+/* Whether the engines are faster than batches where there are matches: from the first word they go to what ends the gap after it at once if that begins
+ * with a rare byte, as in <b>.*?</b>. */
+static bool straight_to_end(const rx_batch *q)
+{
+    const rx_batch_chain *const c = q->chain;
+    if (q->kind != BATCH_CHAIN || c->lead || c->n < 3 || !c->v[1].gap) return false;
+    const rx_batch_words *const w = c->v[2].words;
+    for (uint32_t i = 0; i < w->n; i++) if (w->v[i].low[0] || rx_byte_rank(w->v[i].text[0]) >= RARE_END) return false;
+    return true;
+}
+#endif
 static void plan_batch(rx_ctx *x, rx_hir *const *hirs, size_t n, const rx_options *opt, bool copy, rx_regex *re)
 {
 #if RX_BATCH
@@ -320,6 +347,7 @@ static void plan_batch(rx_ctx *x, rx_hir *const *hirs, size_t n, const rx_option
     const rx_prefilter *const pf = re->strategy >= RX_S_REVERSE_SUFFIX ? &re->aux : &re->pf;
     const bool rare = re->strategy == RX_S_REVERSE_ANCHORED || (pf->fast && (re->strategy == RX_S_LITERAL || (pf->nlits == 1 && pf->min_len > 1)));
     rx_batch_plan(x, hirs[0], re->max_groups, rare, pf->fast && re->strategy < RX_S_REVERSE_SUFFIX, copy, &re->batch);
+    re->ahead = re->batch.kind && !straight_to_end(&re->batch);
     if (re->batch.kind) RX_DEBUG("rx_next_batch can find many matches at once, as a \"%s\"", batches[re->batch.kind]);
 #else
     (void)x; (void)hirs; (void)n; (void)opt; (void)copy; (void)re;
@@ -461,6 +489,7 @@ bool rx_cache_reset(rx_cache *c, const rx_regex *re)
     c->luck = (rx_luck){0};
     c->near = 0;
     c->masks = 0;
+    c->ahead.i = c->ahead.n = c->ahead.wait = c->ahead.used = c->ahead.wasted = 0;
     bool ok = c->pike && c->slots && (!re->use_back || c->back);
     ok &= fit_dfa(&c->set, re->use_dfa && re->all, &re->fwd, budget, true, re->aux.kind != PF_NONE);
     ok &= fit_dfa(&c->fwd, dfa, &re->fwd, budget, false, re->pf.kind != PF_NONE);
@@ -491,13 +520,14 @@ void rx_cache_free(rx_cache *c)
     rx_dfa_free(c->rev);
     rx_dfa_free(c->before);
     free(c->slots);
+    free(c->ahead.m);
     free(c);
 }
 
 size_t rx_cache_memory(const rx_regex *re, const rx_cache *c)
 {
     const rx_dfa *const d[] = {c->fwd, c->rev, c->set, c->before};
-    size_t n = sizeof *c + c->slots_room + rx_pike_memory(c->pike) + (c->back ? rx_back_memory(c->back) : 0);
+    size_t n = sizeof *c + c->slots_room + c->ahead.room + rx_pike_memory(c->pike) + (c->back ? rx_back_memory(c->back) : 0);
     (void)re;                           /* a cache that has been used for others can be larger than this one needs */
     for (size_t i = 0; i < sizeof d / sizeof *d; i++) if (d[i]) n += rx_dfa_memory(d[i]);
     n += c->cap_groups * sizeof *c->groups;
@@ -852,7 +882,7 @@ static bool search(const rx_regex *re, rx_cache *c, const rx_input *in, rx_match
 }
 
 rx_input rx_input_of(const void *hay, size_t len) { return (rx_input){.hay = hay, .len = len, .end = len}; }
-rx_iter rx_iter_of(const void *hay, size_t len) { return (rx_iter){rx_input_of(hay, len), RX_NONE}; }
+rx_iter rx_iter_of(const void *hay, size_t len) { return (rx_iter){rx_input_of(hay, len), RX_NONE, 0}; }
 
 /* For when the first attempt of rx_is_match was not made, or not enough: r is what came of it. */
 static __attribute__((noinline)) bool has_otherwise(const rx_regex *re, rx_cache *c, const void *hay, size_t len, int r)
@@ -976,7 +1006,102 @@ static inline __attribute__((always_inline)) bool advance(const rx_regex *re, rx
     it->in.start = it->last_end = m->end;
     return true;
 }
-bool rx_next(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m) { return advance(re, c, it, m, NULL, 0); }
+
+#if RX_BATCH
+/* rx_next for patterns with a shape: after a few matches it finds the next ones with rx_next_batch and hands them out one by one.
+ * The iterator always stands where the last match it gave out ended, so whatever is done with it or the cache, what was found ahead can be
+ * dropped. As these patterns have no empty matches, where it stands tells which match is next.
+ * Work that nobody asks for has limits: at most four times as many matches as were asked for, and about AHEAD_TEXT of text; and if
+ * it keeps being for nothing, as when a caller only takes the first ten from each text, it is begun later and later. A match that is there already
+ * saves about as much time as it takes to search WORTH bytes. */
+enum { AHEAD_FIRST = 16, AHEAD_MOST = 256, AHEAD_TEXT = 1 << 16, AHEAD_SPANS = 64, AHEAD_BYTES = 1 << 15, WORTH = 64, WAIT_LEAST = 8, WAIT_MOST = 1024, OWN_TAGS = 1 << 24 };
+uint32_t rx_ahead_after = WAIT_LEAST;
+
+/* One that no other iterator has. Those below OWN_TAGS are not tags: an iterator counts its matches with them. */
+static uint64_t new_tag(uint64_t last)
+{
+    static uint64_t taken;
+    if (last && (last + 1) % OWN_TAGS) return last + 1;         /* each cache takes many at once, so threads do not wait for each other */
+    return __atomic_add_fetch(&taken, 1, __ATOMIC_RELAXED) * OWN_TAGS;
+}
+static inline __attribute__((always_inline)) bool is_next(const rx_ahead *a, const rx_iter *it)
+{
+    const rx_input *const in = &it->in;
+    return ((a->tag ^ it->ahead) | (a->at ^ in->start) | (a->end ^ in->end) | (a->len ^ in->len) | (uintptr_t)(in->hay != a->hay) | in->anchored | in->earliest) == 0;
+}
+static inline __attribute__((always_inline)) void hand_out(rx_ahead *a, rx_iter *it, rx_match *m, rx_span *groups, size_t n)
+{
+    const size_t i = a->i++;
+    *m = a->m[i];
+    if (groups) for (size_t g = 0; g < n; g++) groups[g] = a->g[i * a->spans + g];
+    it->in.start = it->last_end = a->at = m->end;
+}
+static __attribute__((noinline)) bool look_ahead(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m, rx_span *groups, size_t n)
+{
+    rx_ahead *const a = &c->ahead;
+    const rx_input *const in = &it->in;
+    const size_t from = in->start;
+    if (in->anchored || in->earliest || from > in->end || in->end > in->len || (groups && n > AHEAD_SPANS)) return advance(re, c, it, m, groups, n);
+    size_t cap = a->cap;
+    if (it->ahead < OWN_TAGS || a->i < a->n || !is_next(a, it)) {
+        if (it->ahead >= OWN_TAGS) it->ahead = 0;               /* another iterator has been here, or something else was done with this one */
+        if (!a->wait) a->wait = rx_ahead_after;
+        if (++it->ahead < a->wait) return advance(re, c, it, m, groups, n);
+        if (it->ahead == a->wait) {                             /* this shows how far apart they are */
+            if (!advance(re, c, it, m, groups, n)) return false;
+            a->cap = AHEAD_TEXT / (m->end - from);
+            return true;
+        }
+        if (a->n) { a->used += a->i; a->wasted += a->to - a->at; }
+        if (a->wasted > a->used * WORTH) { if (a->wait < WAIT_MOST) a->wait *= 2; a->used = a->wasted = 0; }
+        else if (a->used > 4 * AHEAD_MOST) { if (a->wasted < a->used * WORTH / 8 && a->wait > rx_ahead_after) a->wait /= 2; a->used = a->wasted = 0; }
+        cap = a->cap < 1 ? 1 : a->cap < AHEAD_FIRST ? a->cap : AHEAD_FIRST;
+        a->tag = it->ahead = new_tag(a->tag);
+    } else a->used += a->n;
+    a->i = a->n = 0;
+    const size_t spans = groups ? n : 0, each = sizeof *a->m + spans * sizeof *a->g;
+    if (cap > AHEAD_BYTES / each) cap = AHEAD_BYTES / each;
+    a->m = rx_fit(a->m, &a->room, cap * each);
+    if (!a->m) { it->ahead = 0; return advance(re, c, it, m, groups, n); }
+    a->g = (rx_span *)(void *)(a->m + cap);
+    a->spans = spans;
+    rx_iter far = *it;
+    a->n = rx_next_batch(re, c, &far, a->m, cap, groups ? a->g : NULL, n);
+    a->hay = in->hay;
+    a->len = in->len;
+    a->end = in->end;
+    a->at = from;
+    a->to = far.in.start;
+    if (!a->n) return false;
+    const size_t fit = AHEAD_TEXT / ((far.in.start - from) / a->n + 1), more = 4 * cap < AHEAD_MOST ? 4 * cap : AHEAD_MOST;
+    a->cap = fit < 1 ? 1 : fit < more ? fit : more;
+    hand_out(a, it, m, groups, n);
+    return true;
+}
+#endif
+#if RX_BATCH
+/* Of their own, so that patterns without a shape do not pay for the registers these need. */
+static __attribute__((noinline)) bool next_ahead(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m)
+{
+    rx_ahead *const a = &c->ahead;
+    if (RX_LIKELY(a->i < a->n && is_next(a, it))) { hand_out(a, it, m, NULL, 0); return true; }
+    return look_ahead(re, c, it, m, NULL, 0);
+}
+static __attribute__((noinline)) bool next_groups_ahead(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m, rx_span *groups, size_t n)
+{
+    rx_ahead *const a = &c->ahead;
+    if (RX_LIKELY(a->i < a->n && is_next(a, it) && n <= a->spans)) { hand_out(a, it, m, groups, n); return true; }
+    return look_ahead(re, c, it, m, groups, n);
+}
+#endif
+static inline __attribute__((always_inline)) bool step(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m, rx_span *groups, size_t n)
+{
+#if RX_BATCH
+    if (re->ahead) return groups ? next_groups_ahead(re, c, it, m, groups, n) : next_ahead(re, c, it, m);
+#endif
+    return advance(re, c, it, m, groups, n);
+}
+bool rx_next(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m) { return step(re, c, it, m, NULL, 0); }
 bool rx_next_half(const rx_regex *re, rx_cache *c, rx_iter *it, rx_half *h)
 {
     if (!rx_find_half(re, c, &it->in, h)) return false;
@@ -990,7 +1115,7 @@ bool rx_next_half(const rx_regex *re, rx_cache *c, rx_iter *it, rx_half *h)
 bool rx_next_captures(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m, rx_span *groups, size_t n)
 {
     rx_span none;
-    return advance(re, c, it, m, groups ? groups : &none, groups ? n : 0);
+    return step(re, c, it, m, groups ? groups : &none, groups ? n : 0);
 }
 
 /* rx_next_batch for what cannot be done any faster. */
@@ -1250,7 +1375,7 @@ static bool replace_loop(const rx_regex *re, rx_cache *c, const void *hay, size_
     size_t last = 0;
     rx_span *groups = fn ? malloc((re->max_groups + (size_t)1) * sizeof *groups) : NULL;
     bool ok = !fn || groups;
-    for (size_t n = 0; ok && (!limit || n < limit) && advance(re, c, &it, &m, groups, re->max_groups); n++) {
+    for (size_t n = 0; ok && (!limit || n < limit) && step(re, c, &it, &m, groups, re->max_groups); n++) {
         ok = rx_buf_put(out, h + last, m.start - last)
           && (fn ? fn(user, h, &m, groups, re->pat[m.pattern].ngroups, out) : rx_buf_put(out, with, with_len));
         last = m.end;

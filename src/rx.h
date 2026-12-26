@@ -1,7 +1,7 @@
 /* rx: a C port of rust-lang/regex. Linear-time regular expressions over bytes, Unicode by default.
  *
  * A compiled rx_regex is immutable and can be shared between threads. Everything a search writes to
- * lives in an rx_cache: one per thread, allocated up front, so searching itself never allocates. */
+ * lives in an rx_cache: one per thread. It grows with what the text asks for; when there is no more memory, searches do without. */
 #ifndef RX_H
 #define RX_H
 
@@ -113,6 +113,7 @@ typedef struct {
 typedef struct {
     rx_input in;
     size_t   last_end;          /* RX_NONE before the first match */
+    uint64_t ahead;             /* for rx_next alone; 0 before the first match */
 } rx_iter;
 
 typedef struct {
@@ -204,13 +205,15 @@ bool rx_captures(const rx_regex *re, rx_cache *c, const rx_input *in, rx_match *
  * otherwise a match of one pattern hides those of lower priority. Returns how many matched. */
 size_t rx_which(const rx_regex *re, rx_cache *c, const rx_input *in, uint8_t *matched);
 
+/* Going through all matches. The text must stay as it is until the last one, as for some patterns the next ones have been found
+ * already when one is returned. To go on elsewhere, set in.start; another iterator, regex or cache can be used in between. */
 rx_iter rx_iter_of(const void *hay, size_t len);
 bool rx_next(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m);
 bool rx_next_half(const rx_regex *re, rx_cache *c, rx_iter *it, rx_half *h);
 bool rx_next_captures(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m, rx_span *groups, size_t n);
 
 /* The same matches as from calling rx_next again and again, up to cap of them at once. For many patterns of simple shapes
- * this is far faster; rx_describe() tells which. The two can be mixed. With groups, it also has those of each match: n
+ * this is the fastest way, though rx_next does the same inside; rx_describe() tells which. The two can be mixed. With groups, it also has those of each match: n
  * for the first, then n for the second and so on; so there have to be cap * n. NULL: without.
  * Returns how many matches; 0 if there are no more. Fewer than cap does not mean that: go on until it is 0. What is in m and groups past
  * those is undefined. 256 is a good cap; one below 64 costs speed. */

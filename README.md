@@ -19,7 +19,7 @@ and `rx_cache_pool`, for when there is no good place to keep a cache per thread.
 another regex, `rx_get_options` gives back the options a regex was compiled with, and `rx_set_logger` receives
 messages about what the library decides and does.
 
-To go through many matches, ask for them in batches:
+`rx_next` finds matches ahead by itself where that is faster, so the text must stay as it is until the last one. Faster still is to ask for many at once:
 
 ```c
 rx_match m[256];
@@ -207,7 +207,7 @@ asked 174,534 cases, with the same result.)
 
 ## Many matches at once
 
-When matches are short, most of the time of `rx_next` goes into starting and ending each search. `rx_next_batch` does not search one match
+When matches are short, most of the time of going from one to the next goes into starting and ending each search. `rx_next_batch` does not search one match
 after the other: 64 bytes of text become masks that say which bytes belong to a set, and where matches start and end follows from a few
 operations on those. `rx_describe(re).batch` (and the log) says which shape a pattern was found to have:
 
@@ -222,7 +222,7 @@ operations on those. `rx_describe(re).batch` (and the log) says which shape a pa
 | `phrase` | `error \w+`, `"name": "[^"]*"`, `id=(\d+)`, `error.*` | such words, `\b` before, then one class with `+` or `*`, greedy, then perhaps one ASCII byte that is not in it |
 | `chain` | `error (\w+) (\w+)`, `\w+@\w+\.com`, `"id": \d+, "name": "[^"]*"`, `(?:GET\|POST) +\S+ [0-9]{3}`, `error.*timeout`, `"name".*?"url"`, `[a-z_]\w*\s*\(`, `(\w+)\s*=\s*([^;]+);` | up to 16 parts, each at most 64 words or a run of one class with any limits; it may begin with several runs that have nothing in common, but has some word |
 | with `\b` | `\b\w+\b`, `\b[A-Z]\w*\b`, `\b\w{5,8}\b`, `\b(?:ERROR\|WARN)\b.*` | one of these, with `\b` around it in most cases (see below) |
-| `none` | everything else | as fast as `rx_next` |
+| `none` | everything else | one search after the other |
 
 Groups may be anywhere in these, but with `words` only around all of it, and in the words of a `phrase` only if there is one word. Sets have no shape. Longer patterns that begin with a literal have none
 either where the literal search is faster. Where masks cannot tell, as in `fixed` at a member that is not ASCII, the engines look at that part of the text, and at more and more if
@@ -231,15 +231,24 @@ it goes on like that.
 Limits are cheap: a run of at least n is what is left of a mask after shifting it n - 1 times and keeping what is in all; so short runs need no branch. Only if there are characters
 outside ASCII are they counted, for each match.
 
+`rx_next`, `rx_next_captures` and replacing use this too (`look_ahead` in `regex.c`). The first few matches of an iterator are searched for one by one. Then the cache gets
+16 at once, then 64, then 256, but no more than about 64 KB of text have, and hands them out. The iterator itself always stands behind the last match it gave out: it can be copied, moved
+or dropped at any time, and so can the cache be used for something else. What was found ahead belongs to one iterator, by a number no other has, and to the place where that stands; if either is not
+so, it is thrown away. A caller that takes the first few matches of each text and goes on to the next would make that work for nothing. So the cache weighs what was used against
+how much text was searched in vain, and waits for up to 1024 matches if that does not pay, fewer again if it does. Patterns like `<b>.*?</b>`, whose end has a rare byte, are left to the engines (`straight_to_end`), and so are
+anchored searches and those for the earliest end.
+
+Where a byte that has to be there is rare, a vector search for it is faster than masks. `run`, `between` and `fixed` go over to that after some blocks without a match; after a long way to the last one, at once.
+
 `words` marks where a word can begin, by its three rarest bytes, or by the first three of each as Teddy does, and compares those places in full without leaving the
-loop; that is what `rx_next` loses time with. `(?i)` lets `s` and `k` also be U+017F and U+212A: what could have one of those in it is left to the engines.
+loop; that is what single searches lose time with. `(?i)` lets `s` and `k` also be U+017F and U+212A: what could have one of those in it is left to the engines.
 
 Up to 8 words have a bit each in those tables. More, up to 64, are dealt into 8 groups, each word to where it lets the least more through, and three tables of 64-bit masks by the first three bytes then tell
 which words it can be: mostly one, or none. The lowest bit is the one to prefer. That too is a function of its own. If all begin with the same byte, that is searched for where there was none for a while. With more than 64,
 or a nesting of more than 12 levels, there is no shape.
 
 `phrase` finds words in the same way and then looks for the end of the run, a vector at a time. The last run is remembered: what begins within it ends there too, so a text full
-of `a<` takes `a<[^>]*>` no longer than with `rx_next`. Not such a phrase: `[a-z]{2,}` or anything lazy as the run, or more than one byte after it. It is a function
+of `a<` takes `a<[^>]*>` no longer than one search after the other. Not such a phrase: `[a-z]{2,}` or anything lazy as the run, or more than one byte after it. It is a function
 of its own (`noinline`), as it made `words` slower as a part of the one for the other shapes.
 
 `\b` at the start or the end of a pattern mostly says nothing that is not so anyway: `\w+` ends where a word ends, and the first one found begins where a word begins. Then it is left out, and matters only

@@ -730,7 +730,7 @@ static void in_groups(void)
             wrong += rx_shortest_match(re, c, &in, &e1) != rx_shortest_match(vm, cv, &in, &e2) || (e1 != e2 && !(literal && e1 > e2));
             rx_half h1 = {0}, h2 = {0};
             wrong += rx_find_half(re, c, &in, &h1) != rx_find_half(vm, cv, &in, &h2) || h1.at != h2.at || h1.pattern != h2.pattern;
-            rx_iter i1 = {in, RX_NONE}, i2 = i1;
+            rx_iter i1 = {in, RX_NONE, 0}, i2 = i1;
             for (int j = 0; j < 40; j++) {
                 rx_match m1 = {0}, m2 = {0};
                 rx_span g1[4] = {{0}}, g2[4] = {{0}};
@@ -815,7 +815,7 @@ static void runs(void)
             }
             rx_input in = rx_input_of(hay, len);
             if (k % 4 == 3) { in.start = rnd(30); in.end = in.start + rnd((uint32_t)(len - in.start)) + 1; }
-            rx_iter i1 = {in, RX_NONE}, i2 = i1;
+            rx_iter i1 = {in, RX_NONE, 0}, i2 = i1;
             for (;;) {
                 rx_match m1, m2;
                 rx_span g1[3], g2[3];
@@ -915,7 +915,7 @@ static void wide(void)
             const bool literal = !strcmp(rx_describe(re).strategy, "literal");     /* that only knows whole matches, as upstream */
             size_t e1 = 0, e2 = 0;
             wrong += rx_shortest_match(re, c, &in, &e1) != rx_shortest_match(vm, cv, &in, &e2) || (e1 != e2 && !(literal && e1 > e2));
-            rx_iter i1 = {in, RX_NONE}, i2 = i1;
+            rx_iter i1 = {in, RX_NONE, 0}, i2 = i1;
             for (int j = 0; j < 60; j++) {
                 rx_match m1 = {0}, m2 = {0};
                 const bool f1 = rx_next(re, c, &i1, &m1), f2 = rx_next(vm, cv, &i2, &m2);
@@ -984,6 +984,51 @@ static void backwards(void)
 #endif
 
 /* ---- many matches at once --------------------------------------------------------------------- */
+
+/* rx_next and rx_next_captures, which find some matches ahead, against vm: two iterators that share a cache, and all that can come in
+ * between. Then the same memory gets another text, which nothing that was found in the first may be mistaken for. */
+static bool same_one_by_one(const rx_regex *re, const rx_regex *vm, const char *text, size_t len)
+{
+    enum { N = 6 };
+    char *const hay = malloc(len + !len);
+    rx_cache *const c = rx_cache_new(re), *const cv = rx_cache_new(vm);
+    rx_match m, s;
+    rx_span g[N], want[N];
+    bool ok = true;
+#if RX_BATCH
+    rx_ahead_after = 1 + rnd(3);
+#endif
+    for (int round = 0; ok && round < 3; round++) {
+        const size_t cut = round == 1 && len ? rnd((uint32_t)len) : 0;
+        memcpy(hay, text + cut, len - cut);             /* the second time from elsewhere on */
+        memcpy(hay + len - cut, text, cut);
+        rx_iter it[2] = {rx_iter_of(hay, len), rx_iter_of(hay, len)}, slow[2] = {it[0], it[1]}, was = it[0], slow_was = it[0];
+        const uint32_t trouble = rnd(3) ? 0 : 3 + rnd(40);      /* how often something else is done, or never */
+        bool more[2] = {true, true};
+        while (ok && (more[0] || more[1])) {
+            const uint32_t k = more[1] && trouble && !rnd(trouble) ? 1 : !more[0], act = trouble && !rnd(trouble) ? 1 + rnd(8) : 0, n = rnd(N + 1);
+            rx_iter *const i = &it[k], *const j = &slow[k];
+            if (!more[k]) continue;
+            if (act == 1) { was = *i; slow_was = *j; }  /* a copy, and back to it, but not for ever */
+            else if (act == 2 && was.in.end == i->in.end && !rnd(3)) { *i = was; *j = slow_was; }
+            else if (act == 3 && i->in.start < i->in.end) { i->in.start += rnd((uint32_t)(i->in.end - i->in.start < 40 ? i->in.end - i->in.start : 40) + 1); j->in.start = i->in.start; }
+            else if (act == 4 && i->in.start <= len) { i->in.end = i->in.start + rnd((uint32_t)(len - i->in.start) + 1); j->in.end = i->in.end; }
+            else if (act == 5) { const bool a = rx_next_half(re, c, i, &(rx_half){0}), b = rx_next_half(vm, cv, j, &(rx_half){0}); ok = a == b; more[k] = a; continue; }
+            else if (act == 6) { rx_match few[5]; const size_t got = rx_next_batch(re, c, i, few, 5, NULL, 0); for (size_t z = 0; ok && z < got; z++) ok = rx_next(vm, cv, j, &s) && s.start == few[z].start && s.end == few[z].end; if (got < 5) j->in.start = i->in.start; if (got || !ok) continue; }     /* at the end it has tried once more, one further */
+            else if (act == 7) rx_is_match(re, c, "error 12 a=b", 12);
+            const bool groups = rnd(2), r = groups ? rx_next_captures(re, c, i, &m, g, n) : rx_next(re, c, i, &m);
+            more[k] = rx_next_captures(vm, cv, j, &s, want, N);
+            ok = r == more[k] && (!r || (m.start == s.start && m.end == s.end && !m.pattern && i->last_end == m.end && (!groups || !memcmp(g, want, n * sizeof *g))));
+        }
+        if (round == 1 && rnd(2)) ok = ok && rx_cache_reset(c, re);
+    }
+#if RX_BATCH
+    rx_ahead_after = 8;
+#endif
+    rx_cache_free(c); rx_cache_free(cv);
+    free(hay);
+    return ok;
+}
 
 /* rx_next_batch against the Pike VM: every shape, with and without AVX2, and patterns that only look like one. */
 static void batches(void)
@@ -1059,6 +1104,7 @@ static void batches(void)
                 if (ok && got) ok = it.in.start >= slow.in.start && it.last_end == slow.last_end;     /* it may have looked further, for an empty one */
                 if (!ok && !wrong++) printf("%s: cap %zu, n %zu, text %d of %zu bytes\n", pats[i].pat, cap, n, k, len);
             }
+            if (k % 4 == 1 && !same_one_by_one(re, vm, hay, len) && !wrong++) printf("%s: one by one, text %d of %zu bytes\n", pats[i].pat, k, len);
             free(m); free(g); free(hay);
         }
         rx_cache_free(c); rx_cache_free(cv);
@@ -1103,13 +1149,32 @@ static bool same_in_batches(const rx_regex *re, const rx_regex *vm, const char *
         for (size_t j = 0; ok && j < got; j++)
             ok = rx_next_captures(vm, cv, &slow, &s, want, N) && s.start == m[j].start && s.end == m[j].end && (!with || !memcmp(want, g + j * N, sizeof want));
     }
-    ok = ok && !rx_next(vm, cv, &slow, &s);
+    ok = ok && !rx_next(vm, cv, &slow, &s) && same_one_by_one(re, vm, text, len);
     rx_cache_free(c); rx_cache_free(cv);
     free(m); free(g); free(hay);
 #if RX_BATCH
     rx_masks_after = 16;
 #endif
     return ok;
+}
+
+/* What other seeds have found. A word that can be a shorter one, then a run that has to give a character back only after the shorter one. */
+static void found_by_chance(void)
+{
+    static const struct { const char *p, *text; } v[] = {{"(?:ab|a)[a-z]*[a-z]+ \\.", "ab ."}, {"(?:ab|a)b*[^.]+\\. ", "ab. "}, {"(?:ab|a|abc)[a-z]*[^ ]+ \\.", "abc . ab . a ."}, {"(ab|a)([a-z]*)([a-z]+) \\.", "xab . ab abc . ab ."},
+        /* and one that begins where the match before ended within a character */
+        {"[\\x{e9}a]+(b)(?-u:[^b]){1,3}", "abca\xC3\xA9" "b  \xC3\xA9" "ab a\xC3\xA9\xC3\xA9" "ab"}};
+    for (size_t i = 0; i < sizeof v / sizeof *v; i++) {
+        rx_regex *re = make(v[i].p, RX_BYTES), *vm = make(v[i].p, RX_BYTES | RX_PIKE_ONLY);
+        for (int k = 0; k < 40; k++) {              /* over and over, as masks are only used after a block */
+            char text[4000];
+            size_t len = 0;
+            const size_t one = strlen(v[i].text);
+            for (int n = k < 20 ? 1 : 30; n--; len += one) memcpy(text + len, v[i].text, one);
+            CHECK(same_in_batches(re, vm, text, len, 1 + rnd(20), k & 2));
+        }
+        rx_free(re); rx_free(vm);
+    }
 }
 /* What random texts seldom have, at every place in a block: something that is not UTF-8 by itself, and matches right after a long gap. */
 static void batch_places(void)
@@ -2085,6 +2150,7 @@ static void word_bounds(void)
                 for (size_t j = 0; ok && j < got; j++) ok = rx_next_captures(vm, cv, &slow, &one, span, N) && one.start == m[j].start && one.end == m[j].end && (!with || !memcmp(span, g + j * N, sizeof span));
             }
             bad_here += !(ok && !rx_next(vm, cv, &slow, &one));
+            if (round % 4 == 1) bad_here += !same_one_by_one(re, vm, hay, len);
             if (round < 2) { rx_team_tune(t, 40 + rnd(500), rnd(700)); bad_here += !same_by_team(t, vm, cv, hay, len); }
             free(hay);
         }
@@ -2392,6 +2458,7 @@ int main(void)
     many_patterns();
     in_groups();
     batches();
+    found_by_chance();
     batch_places();
     words_and("words", ONLY_WORDS);
     words_and("phrase", PHRASES);

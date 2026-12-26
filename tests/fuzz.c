@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "rx_int.h"
 #include "rx_automata.h"
 
 static uint64_t rng;
@@ -209,6 +210,9 @@ int main(int argc, char **argv)
         }
         if (n == NCFG) {
             compiled++;
+#if RX_BATCH
+            rx_ahead_after = 1 + rnd(4);
+#endif
             if (it % 4 == 0) deep(set, npat, flags, re[0], ca[0]);
             for (int k = 0; k < 8; k++) {
                 char tmp[256];

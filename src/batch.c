@@ -1097,7 +1097,7 @@ static RX_COLD uint64_t invalid(const uint8_t *hay, size_t begin, size_t at, siz
 
 #define BY_MASKS ((size_t)1 << (8 * sizeof(size_t) - 1))    /* in *unsure: go on from there, by masks */
 /* After so many blocks without a byte that every match has, looks for just that byte, which is faster. */
-enum { IDLE = 8 };
+enum { IDLE = 8 };                          /* after one block, if the last time that went far */
 static size_t next_byte(const uint8_t *hay, size_t at, size_t end, uint8_t b)
 {
 #if RX_WITH_PREFILTER || RX_WITH_FULL_DFA || RX_WITH_LAZY_DFA

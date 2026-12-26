@@ -376,6 +376,7 @@ enum { BATCH_REACH = BATCH_ITEMS * 4 };
 /* masks: kept from one call to the next, 0 at first: whether BATCH_CHAIN is to go on by masks. It begins with that after so many attempts that are
  * close together, rx_masks_after; tests set that to 1, which means at once and always. */
 extern uint32_t rx_masks_after;
+extern uint32_t rx_ahead_after;     /* after how many matches rx_next begins to find more than one at a time; 1 in tests */
 extern uint32_t rx_far_off;         /* how far away `other` has to be to go there; less in tests */
 size_t rx_batch_search(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n, size_t *unsure, uint8_t *masks);
 #endif
