@@ -408,12 +408,12 @@ static const rx_batch_words *plan_words(rx_ctx *x, const rx_hir *h, uint32_t ngr
         memcpy(v[i].low, l.low[i], n);
         memset(v[i].mask, 0xFF, n);
     }
-    if (p.n == 1 && p.min > 1) {
+    if (p.n == 1) {
         uint32_t used = 0;
         for (uint32_t k = 0; k < 3; k++) {
             uint32_t best = BATCH_WORD_LEN;
             for (uint32_t i = 0; i < p.min; i++) if (!(used >> i & 1) && (best == BATCH_WORD_LEN || rx_byte_rank(v[0].text[i]) < rx_byte_rank(v[0].text[best]))) best = i;
-            if (best == BATCH_WORD_LEN) best = p.rare[0];       /* it only has two */
+            if (best == BATCH_WORD_LEN) best = p.rare[0];       /* it only has two, or one */
             used |= 1u << best;
             p.rare[k] = (uint8_t)best;
             p.byte[k] = v[0].text[best];
@@ -542,9 +542,31 @@ static bool words_overlap(const rx_batch_words *w, const rx_batch_step *run)    
     }
     return false;
 }
+static bool high_overlap(const rx_batch_step *a, const rx_batch_step *b)          /* beyond ASCII; true: perhaps */
+{
+    if (!a->high || !b->high) return false;
+    if (a->high != HIGH_RANGES) { const rx_batch_step *const t = a; a = b; b = t; }
+    if (a->high != HIGH_RANGES) return true;
+    if (b->high == HIGH_RANGES) {
+        for (uint32_t i = 0, j = 0; i < a->nranges && j < b->nranges;) {
+            const rx_range x = a->ranges[i], y = b->ranges[j];
+            if (x.hi >= 0x80 && y.hi >= 0x80 && x.lo <= y.hi && y.lo <= x.hi) return true;
+            if (x.hi < y.hi) i++; else j++;
+        }
+        return false;
+    }
+#if RX_WITH_UNICODE_PERL
+    uint32_t n = 0;                             /* \s and the like: few enough to look at each */
+    if (b->high != HIGH_WORD) return true;
+    for (uint32_t i = 0; i < a->nranges; i++) for (uint32_t c = a->ranges[i].lo < 0x80 ? 0x80 : a->ranges[i].lo; c <= a->ranges[i].hi; c++) if (++n > 64 || rx_uni_is_word(c)) return true;
+    return false;
+#else
+    return true;
+#endif
+}
 static bool runs_overlap(const rx_batch_step *a, const rx_batch_step *b)
 {
-    if (a->high && b->high) return true;
+    if (high_overlap(a, b)) return true;
     for (uint32_t i = 0; i < 16; i++) if (a->set[i] & b->set[i]) return true;
     return false;
 }
@@ -578,11 +600,31 @@ static bool only_one_way(rx_batch_step *v, uint32_t n, const bool *lazy)
             a->max = a->min;
             continue;
         }
+        /* \s*[^;]+; the first takes all it can. If then nothing is left for the second, it gives back one character, see `give_back` */
+        if (i && j == i + 1 && !v[j].words && v[j].min == 1 && !v[j].max && !a->max && !lazy[i] && !lazy[j] && runs_overlap(a, &v[j])) {
+            const rx_batch_step *const f = j + 1 < n ? &v[j + 1] : NULL;
+            if (f && (f->words ? words_overlap(f->words, a) || words_overlap(f->words, &v[j]) : !f->min || runs_overlap(f, a) || runs_overlap(f, &v[j]))) return false;
+            a->over = true;
+            continue;
+        }
         clash = clash || (v[j].words ? words_overlap(v[j].words, a) : runs_overlap(a, &v[j]));
         if (clash && i && j == i + 1 && v[j].words && !v[j].words->odd && !a->max && a->min <= 12) { a->gap = lazy[i] ? 2 : 1; continue; }
         if (clash && (!i || !a->max || a->min != a->max)) return false;
     }
     return true;
+}
+/* The runs before the first word: from that it goes back over them, so there has to be one way for that too, and what is found at a later word may not begin earlier. */
+static bool one_way_back(const rx_batch_step *v, uint32_t lead)
+{
+    bool fixed = v[0].min != 0, apart = true;
+    if (lead < 2) return true;
+    for (uint32_t j = 0; j < lead; j++) {
+        if (v[j].gap || v[j].over) return false;
+        for (uint32_t i = j; i-- > 0;) { if (runs_overlap(&v[i], &v[j])) return false; if (v[i].min) break; }
+        fixed = fixed && (!j || (v[j].min && !v[j].max));
+        apart = apart && !words_overlap(v[lead].words, &v[j]);
+    }
+    return fixed || apart;
 }
 static void add_words(uint8_t *set, uint8_t *high, const rx_batch_words *w)
 {
@@ -603,7 +645,7 @@ static void add_step(uint8_t *set, uint8_t *high, const rx_batch_step *v)
 uint32_t rx_masks_after = 16;
 /* What of a chain can be done by masks: its first steps, as long as they are one word each, or runs of a fixed length or without a limit. NULL: less
  * than two. `sharp`, as it goes back from where they end. */
-static const rx_batch_masks *plan_masks(rx_ctx *x, const rx_batch_step *v, uint32_t n)
+static const rx_batch_masks *plan_masks(rx_ctx *x, const rx_batch_step *v, uint32_t n, uint32_t lead)
 {
     rx_batch_masks k = {0};
     if (v[0].words && (v[0].words->before || v[0].words->after)) return NULL;
@@ -611,7 +653,7 @@ static const rx_batch_masks *plan_masks(rx_ctx *x, const rx_batch_step *v, uint3
         const rx_batch_masks was = k;
         const rx_batch_words *const w = v[i].words;
         const bool star = !w && !v[i].max;
-        if (w ? w->n != 1 || w->odd : v[i].gap || (star ? i && !v[i].sharp : v[i].min != v[i].max)) break;
+        if (w ? w->n != 1 || w->odd : v[i].gap || v[i].over || (star ? i && !v[i].sharp : v[i].min != v[i].max)) break;
         const uint32_t len = w ? w->len[0] : v[i].min;
         bool full = len + star + k.nops > MASK_OPS;
         for (uint32_t j = 0; j < (w ? len : 1) && !full; j++) {
@@ -642,7 +684,7 @@ static const rx_batch_masks *plan_masks(rx_ctx *x, const rx_batch_step *v, uint3
         k.shortest += len;
         if (w && !k.probe) k.probe = (uint8_t)(k.nops - 1);
     }
-    if (k.steps < 2) return NULL;
+    if (k.steps < 2 || k.steps <= lead) return NULL;
     for (uint32_t s = 0; s < k.nsets; s++) {
         if (k.set[s].one || k.set[s].high == HIGH_NONE || k.set[s].high == HIGH_BYTES) continue;
         rx_batch *const more = rx_alloc(x, sizeof *more);
@@ -667,7 +709,7 @@ static uint8_t plan_chain(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t 
     rx_batch_step v[BATCH_STEPS] = {{0}};
     bool lazy[BATCH_STEPS] = {0}, sure[PARTS + 1] = {true};     /* sure: how far in that is does not depend on the word */
     rx_batch_edge where[PARTS + 1] = {{0, 0}};                  /* the place before each part */
-    uint32_t n = 0;
+    uint32_t n = 0, lead = 0;                   /* lead: runs before the first word */
     list all, one;
     if (!take_apart(&t, h) || t.n < 2) return BATCH_NONE;
     for (uint32_t i = 0; i < t.n; i++) {            /* before anything is allocated */
@@ -685,7 +727,7 @@ static uint8_t plan_chain(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t 
             for (uint32_t g = 1; g < ngroups; g++) edge = edge || at[g][0] == k || at[g][1] == k;
             for (uint32_t w = 0; w < all.n; w++) empty = empty || !all.len[w];
             if (edge && !empty && all.n * one.n > 1) break;     /* the words end where a group does, or it would depend on the word where that is */
-            if (n == 1 && !v[0].words && !empty && one.odd) break;      /* the word to search for after a run is better without that */
+            if (n && lead == n && !empty && one.odd) break;      /* the word to search for after a run is better without that */
             if (!cross(&all, &one)) break;
             len[k + 1] = all.len[0];
         }
@@ -713,6 +755,7 @@ static uint8_t plan_chain(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t 
             }
             if (!add(&run, r, STAR, true)) return BATCH_NONE;
             memcpy(v[n].set, run.v[0].set, 16);
+            lead += lead == n;
             v[n].high = run.v[0].high;
             if (v[n].high == HIGH_RANGES) { v[n].ranges = r->u.ranges; v[n].nranges = r->n; }
             k = i + 1;
@@ -721,13 +764,12 @@ static uint8_t plan_chain(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t 
         where[k] = (rx_batch_edge){(int8_t)(n + 1), 0};
         sure[k] = true;
     }
-    const bool lead = !v[0].words;
-    if (n < 2 || (lead && (!v[1].words || v[1].words->odd)) || !only_one_way(v, n, lazy)) return BATCH_NONE;
+    if (n < 2 || lead == n || (lead && v[lead].words->odd) || !only_one_way(v, n, lazy) || !one_way_back(v, lead)) return BATCH_NONE;
     for (uint32_t g = 1; g < ngroups; g++) for (uint32_t e = 0; e < 2; e++) if (at[g][e] != NOWHERE && !sure[at[g][e]]) return BATCH_NONE;
 
     rx_batch_chain *const c = rx_alloc(x, sizeof *c + n * sizeof *v);
     rx_batch_edge (*const edges)[2] = rx_alloc(x, (ngroups + (size_t)1) * sizeof *edges);
-    *c = (rx_batch_chain){.at = (const rx_batch_edge (*)[2])edges, .n = (uint8_t)n, .rare = 0xFF, .lead = lead, .dense = fast ? 512 : 12};
+    *c = (rx_batch_chain){.at = (const rx_batch_edge (*)[2])edges, .n = (uint8_t)n, .rare = 0xFF, .lead = (uint8_t)lead, .dense = fast ? 512 : 12};
     memcpy(c->v, v, n * sizeof *v);
     for (uint32_t g = 1; g < ngroups; g++) for (uint32_t e = 0; e < 2; e++) edges[g][e] = at[g][e] == NOWHERE ? (rx_batch_edge){-1, 0} : where[at[g][e]];
     q->words = v[lead].words;
@@ -744,6 +786,8 @@ static uint8_t plan_chain(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t 
     for (uint32_t i = lead, most = 1; i + 1 < n; i++) if (v[i].gap && v[i + 1].words->min > most) { most = v[i + 1].words->min; c->seek = (uint8_t)(i + 1); }
     bool gaps = false;
     for (uint32_t i = 0; i < n; i++) gaps = gaps || v[i].gap;
+    for (uint32_t i = 0; i < n; i++) { if (gaps && v[i].over) return BATCH_NONE; c->over = c->over || v[i].over; }      /* going back in a gap, what failed could be a match from further to the left */
+    for (uint32_t i = lead; i-- > 0 && !c->near_min;) { add_step(c->near, &c->near_high, &v[i]); c->near_min = (uint8_t)(v[i].min < 4 ? v[i].min : 4); }
     if (!gaps) {                                /* the longest word after the first */
         uint32_t most = 2;
         for (uint32_t i = lead + 1u; i < n; i++) if (v[i].words && !v[i].words->odd && v[i].words->min > most) { most = v[i].words->min; c->seek = (uint8_t)i; }
@@ -761,7 +805,18 @@ static uint8_t plan_chain(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t 
         }
     }
     c->check = !gaps && c->seek;
-    c->gaps = gaps || c->seek;                  /* that function is for both */
+    c->gaps = gaps || c->seek || c->over;                  /* that function is for both */
+    c->other = 0xFF;
+    if (!c->seek && c->rare != 0xFF) {
+        uint32_t next = 256;
+        for (uint32_t i = lead; i < n; i++) {
+            const rx_batch_words *const w = v[i].words;
+            for (uint32_t k = 0; w && w->n == 1 && k < w->len[0]; k++) {
+                const uint8_t b = w->v[0].text[k];
+                if (!w->v[0].low[k] && b < 0x80 && b != c->rare && rx_byte_rank(b) < next) { next = rx_byte_rank(b); c->other = b; c->other_step = (uint8_t)i; c->other_off = (uint8_t)k; }
+            }
+        }
+    }
     if (gaps) c->dense = 4;                     /* those that fail take little time */
     c->must = 0xFF;
     c->word_worth = gaps ? 128 : 32;            /* without gaps it is nearly always a match */
@@ -770,7 +825,7 @@ static uint8_t plan_chain(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t 
     for (uint32_t i = lead; c->rare != 0xFF && i <= last; i++) add_step(c->upto, &c->upto_high, &v[i]);
     for (uint32_t i = 0; i < n; i++) { add_step(c->all, &high, &v[i]); c->open = c->open || (!v[i].words && !v[i].max); }
     c->lines = !set_has(c->all, '\n');
-    if (!gaps) c->masks = plan_masks(x, c->v, n);
+    if (!gaps) c->masks = plan_masks(x, c->v, n, lead);
     q->chain = c;
     return BATCH_CHAIN;
 }
@@ -880,7 +935,7 @@ static uint8_t look_kind(const rx_hir *h) { return h->kind != RX_H_LOOK ? 0 : h-
 static bool ends_one_way(const rx_batch *q, const rx_hir *last, uint8_t kind)
 {
     const rx_batch_step *const v = &q->chain->v[q->chain->n - 1];
-    for (uint32_t i = 0; i < q->chain->n; i++) if (q->chain->v[i].gap) return false;        /* another place for what comes after it could do */
+    for (uint32_t i = 0; i < q->chain->n; i++) if (q->chain->v[i].gap || q->chain->v[i].over) return false;        /* another place for what comes after it could do */
     if (v->words) return v->words->n == 1;
     return v->min && !v->gap && (last->kind != RX_H_REP || last->greedy) && in_words(last->kind == RX_H_REP ? last->u.sub : last, kind);
 }
@@ -935,7 +990,7 @@ static uint8_t plan_bounded(const plan *p, const rx_hir *h)
         uint8_t set[16] = {0};
         const rx_hir *const merged = merge_start(p->x, part, kind, set);
         if (merged && (k = try_chain(p, merged)) && !p->q->chain->v[0].words && (!after || ends_one_way(p->q, last, kind))) {
-            p->q->before = before; p->q->after = left_after; p->q->tail = after; p->q->starts = true;
+            p->q->before = before; p->q->after = left_after; p->q->tail = after; p->q->starts = 1;
             memcpy(p->q->start, set, sizeof set);
             return k;
         }
@@ -943,6 +998,20 @@ static uint8_t plan_bounded(const plan *p, const rx_hir *h)
             p->q->before = before; p->q->after = left_after; p->q->tail = after;
             return k;
         }
+    }
+    return BATCH_NONE;
+}
+
+/* [a-z_]\w*\s*\(: as \w+\s*\(, but from the first that can be the start on. */
+static uint8_t plan_slide(const plan *p, const rx_hir *h)
+{
+    for (uint8_t kind = 2; kind; kind--) {
+        uint8_t set[16] = {0};
+        const rx_hir *const merged = merge_start(p->x, h, kind, set);
+        if (!merged || !try_chain(p, merged) || p->q->chain->v[0].words) continue;
+        p->q->starts = 2;
+        memcpy(p->q->start, set, sizeof set);
+        return BATCH_CHAIN;
     }
     return BATCH_NONE;
 }
@@ -958,7 +1027,7 @@ void rx_batch_plan(rx_ctx *x, const rx_hir *h, uint32_t ngroups, bool rare, bool
     if ((q->words = plan_words(x, h, ngroups, t.at, false))) {
         kind = BATCH_WORDS;
         place[1] = (rx_batch_place){FROM_END, 0};
-    } else if (!(kind = try_row(&p, h)) && !(kind = try_phrase(&p, h)) && !(kind = try_chain(&p, h))) kind = plan_bounded(&p, h);
+    } else if (!(kind = try_row(&p, h)) && !(kind = try_phrase(&p, h)) && !(kind = try_chain(&p, h)) && !(kind = plan_bounded(&p, h))) kind = plan_slide(&p, h);
     if (!kind) { *q = (rx_batch){0}; return; }
     if (copy) {                                 /* the HIR is not ours to keep */
         if (q->nranges) q->ranges = own_ranges(x, q->ranges, q->nranges);
@@ -1043,6 +1112,13 @@ static size_t next_byte(const uint8_t *hay, size_t at, size_t end, uint8_t b)
 #endif
 }
 
+/* Whether the second byte that a match needs is far from `at`. */
+uint32_t rx_far_off = 4096;
+static __attribute__((noinline)) bool far_off(const rx_batch_chain *restrict c, const uint8_t *restrict hay, size_t at, size_t end)
+{
+    return c->other != 0xFF && end - at > rx_far_off && next_byte(hay, at, at + rx_far_off, c->other) == RX_NONE;
+}
+
 /* Writes down where the bits are, as starts or ends of matches. Always eight at once, so that how many there are is mostly not something to guess:
  * what is too much is overwritten by the next. SLACK: the most room this takes, for up to 32. */
 enum { SLACK = 40, DENSE = 72, SMALL = 80 };       /* DENSE: up to 64 */
@@ -1090,8 +1166,11 @@ static size_t back_in_word(uint8_t kind, const uint8_t *hay, size_t len, size_t 
     while (s > begin && i - s < 4 && (hay[s] & 0xC0) == 0x80) s--;
     return kind == 2 && rx_utf8_decode(hay + s, i - s, &cp) == i - s && (rx_look_before(hay, i) & CTX_WORD_U) ? s : i;
 }
-static __attribute__((noinline)) bool edges(const rx_batch *restrict q, const uint8_t *restrict hay, size_t len, size_t from, size_t to)
+/* begin: where the match does, and where the step after the first; the match can turn out to begin later (`starts`). */
+static __attribute__((noinline)) bool edges(const rx_batch *restrict q, const uint8_t *restrict hay, size_t len, size_t *restrict begin, size_t to)
 {
+    if (q->starts == 2) { while (begin[0] < begin[1] && (hay[begin[0]] >= 0x80 || !set_has(q->start, hay[begin[0]]))) begin[0]++; return begin[0] < begin[1]; }
+    const size_t from = begin[0];
     return (!q->starts || (hay[from] < 0x80 && set_has(q->start, hay[from]))) && (!q->before || edge(q->before, hay, len, from)) && (!q->after || edge(q->after, hay, len, to));
 }
 /* Leaves the matches that are bounded as they should be, and not too long. */
@@ -1134,6 +1213,21 @@ static __attribute__((noinline)) size_t high_member(uint8_t high, const rx_range
     uint32_t lo = 0, hi = nranges;
     while (lo < hi) { const uint32_t mid = (lo + hi) / 2; if (ranges[mid].hi < cp) lo = mid + 1; else hi = mid; }
     return lo < nranges && ranges[lo].lo <= cp ? n : 0;
+}
+/* \s*[^;]+ where the first run v goes from `from` to `to`, and there is none of the second there: where the second begins if it gets the last character
+ * that it can have, or RX_NONE. */
+static __attribute__((noinline)) size_t give_back(const rx_batch_step *restrict v, const uint8_t *restrict hay, size_t from, size_t to, size_t end)
+{
+    const rx_batch_step *const b = v + 1;
+    if (to < end && (hay[to] < 0x80 ? set_has(b->set, hay[to]) : b->high && (b->high == HIGH_BYTES || high_member(b->high, b->ranges, b->nranges, hay, to, end)))) return to;
+    size_t least = from;
+    for (uint32_t i = 0; i < v->min; i++) { least++; while (v->high != HIGH_BYTES && least < to && (hay[least] & 0xC0) == 0x80) least++; }
+    while (to > least) {
+        to--;
+        while (v->high != HIGH_BYTES && to > least && (hay[to] & 0xC0) == 0x80) to--;
+        if (hay[to] < 0x80 ? set_has(b->set, hay[to]) : b->high && (b->high == HIGH_BYTES || high_member(b->high, b->ranges, b->nranges, hay, to, end))) return to;
+    }
+    return RX_NONE;
 }
 /* Where word w of p ends if it is at `at` with one of the letters that (?i) adds, or RX_NONE. */
 static RX_COLD size_t odd_word(const rx_batch_words *restrict p, uint32_t w, const uint8_t *restrict hay, size_t at, size_t end)

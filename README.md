@@ -180,7 +180,7 @@ operations on those. `rx_describe(re).batch` (and the log) says which shape a pa
 | `pair` | `(\w+)=(\w+)` | two runs of the same class around one byte |
 | `words` | `error`, `timeout\|failed`, `(?i)session`, `\berrors?\b`, `gr[ae]y` | at most 64 words of at most 32 bytes, all told; `\b` before and after |
 | `phrase` | `error \w+`, `"name": "[^"]*"`, `id=(\d+)`, `error.*` | such words, `\b` before, then one class with `+` or `*`, greedy, then perhaps one ASCII byte that is not in it |
-| `chain` | `error (\w+) (\w+)`, `\w+@\w+\.com`, `"id": \d+, "name": "[^"]*"`, `(?:GET\|POST) +\S+ [0-9]{3}`, `error.*timeout`, `"name".*?"url"` | up to 16 parts, each at most 64 words or a run of one class with any limits; if it begins with a run, a word comes next |
+| `chain` | `error (\w+) (\w+)`, `\w+@\w+\.com`, `"id": \d+, "name": "[^"]*"`, `(?:GET\|POST) +\S+ [0-9]{3}`, `error.*timeout`, `"name".*?"url"`, `[a-z_]\w*\s*\(`, `(\w+)\s*=\s*([^;]+);` | up to 16 parts, each at most 64 words or a run of one class with any limits; it may begin with several runs that have nothing in common, but has some word |
 | with `\b` | `\b\w+\b`, `\b[A-Z]\w*\b`, `\b\w{5,8}\b`, `\b(?:ERROR\|WARN)\b.*` | one of these, with `\b` around it in most cases (see below) |
 | `none` | everything else | as fast as `rx_next` |
 
@@ -273,6 +273,13 @@ Batches of 256 against `find_iter` of the crate (which has no batches), MB/s on 
 | bound, hex | `\b0[xX][0-9a-fA-F]+\b`, in real files | 41040 | 24658 | 1.7 | 1.2 |
 | bound, error.* | `\b(?:error\|failed)\b.*` | 3054 | 348 | 8.1 | 6.2 |
 | bound, 2 spaces | ` {2,}`, in real files | 14826 | 9038 | 1.6 | 0.7 |
+| call, [A-Za-z_] | `[A-Za-z_]\w*\s*\(`, in real files | 9239 | 4975 | 1.9 | 1.7 |
+| call, 2 words | `(\w+)\s+(\w+)\s*\(`, in real files | 8987 | 3484 | 2.6 | 2.2 |
+| call, x = | `\b(\w+)\s*=`, in real files | 933 | 500 | 1.8 | 1.9 |
+| call, type x = ...; | `(\w+)\s+(\w+)\s*=\s*([^;\n]+);`, hardly any `;` | 42367 | 44573 | 1.0 | 0.8 |
+| call, x = to \n | `(\w+)\s*=\s*([^;\n]+)`, in real files | 532 | 223 | 2.4 | 2.4 |
+| call, in a log | `(\w+)\s*\(`, hardly any | 46142 | 43330 | 1.0 | 0.9 |
+| call, word error | `\w+\s+error`, in real files, hardly any | 31799 | 26412 | 1.3 | 0.9 |
 | list, 20 words | 20 frequent words | 1427 | 63 | 17.2 | 15.2 |
 | list, 10 words | 10 frequent words | 1977 | 258 | 6.1 | 5.4 |
 | list, \b 12 | `\b(?:12 words)\b` | 1402 | 113 | 10.0 | 9.3 |
@@ -287,7 +294,7 @@ Batches of 256 against `find_iter` of the crate (which has no batches), MB/s on 
 | list, 10 absent | 10 names | 12494 | 15558 | 0.8 | 0.4 |
 | batch, email, no shape | `[a-z0-9.]+@[a-z0-9.]+\.[a-z]{2,4}` | 22502 | 22562 | 1.0 | 0.9 |
 
-The rows `gap`, `last`, `masks`, `bound` and `list` were measured later than the others, on 2026-12-26, with the laptop running more slowly: compare ratios, not speeds. Until then the last column of `gap`, `last` and some of `list`
+The rows `gap`, `last`, `masks`, `bound`, `call` and `list` were measured later than the others, on 2026-12-26, with the laptop running more slowly: compare ratios, not speeds. Until then the last column of `gap`, `last` and some of `list`
 was wrong: it had the ratio to the version before.
 
 So it is about 10 times as fast or more where matches are frequent and the pattern is simple, and not elsewhere: a pattern that is searched for by a rare byte or literal already
@@ -309,8 +316,14 @@ of its own (`noinline`): as a part of the one for the other shapes, it made `wor
 `\b` at the start or the end of a pattern mostly says nothing that is not so anyway: `\w+` ends where a word ends, and the first one found begins where a word begins. Then it is left out, and matters only
 where a search starts or stops within a word (`skip`, `tail`). Else it is looked at for each match that was found (`edges`), which is right only if there is no other way to match there; so not after a lazy
 run or a gap, or before a run that can be empty. `\b\w{5,8}\b` is searched for as `\w{5,}`, and longer ones are dropped. That made such patterns 4 to 13 times as fast as before, and ` {2,}`, which now goes past blocks that
-have only short runs, 3.8 times (it was slower than Rust). Rust is measured with `find_iter`, one thread, as everywhere here. Without a shape are still `\b\w+\s*\(`, `\b(\w+)\s*=` and `\b[\w.-]+@`. After a byte that is not UTF-8, `\b` sees
+have only short runs, 3.8 times (it was slower than Rust). Rust is measured with `find_iter`, one thread, as everywhere here. Without a shape is still `\b[\w.-]+@`. After a byte that is not UTF-8, `\b` sees
 the character before it, as in Rust, so a run can begin where `\b` does not hold (`word_bounds()` in `tests/features.c`).
+
+Calls and assignments, `\w+\s*\(` or `(\w+)\s*=\s*([^;]+);`, are chains with several runs before the first word: from that the search goes back over each (`runs_start`), which needs one way for that too
+(`one_way_back`). In `\s*[^;]+` the second run can have in it what the first has. The first takes all it can, and gives back a character only if nothing would be left for the second (`give_back`). `[a-z_]\w*\s*\(` is searched for as `\w+\s*\(`, and
+begins at the first character in that run that can be the first. Measured with 21 such patterns on other texts than the table's: on C source 1.2 to 6.8 times as fast as before, and no faster where they hardly occur; on logs 0.9 to 1.6 times; 2.6 times as fast as Rust on average, before 1.4.
+Where attempts keep failing and the pattern needs a second byte that is more than 4 KB away, as `;` in `(\w+)=(\w+);`, the search goes there (`far_off`, `before_other`); without that, such a pattern was 20 times slower on a text with many `=` and hardly any `;`.
+Tests make that distance shorter with `rx_far_off`.
 
 `chain` is for what has only one way to match: what follows a run must not be able to begin with a member of it, unless the run has a fixed length, or words follow that it can have in it too (a gap, see below). The search finds the first word as `words` does, goes back over a run before it, and follows the parts after it. If there is a rare byte in a later part, it
 jumps from one of those to the next as long as that pays. What came after a run and did not match is not tried again from within the same run. Where many attempts fail close together the engines

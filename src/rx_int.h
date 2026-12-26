@@ -287,6 +287,7 @@ typedef struct {
     uint8_t  set[16], high;
     bool     sharp;                     /* a run: what comes before it cannot end with a member of it, so going back it begins at one place only */
     uint8_t  gap;                       /* the words after it can also be in it: 1: the last place they fit, 2: the first */
+    bool     over;                      /* a run after it can have the same in it, and needs one character: it may have to give that back */
 } rx_batch_step;
 typedef struct { int8_t step; uint8_t off; } rx_batch_edge;     /* so far into that step; step -1: the group is never there */
 /* BATCH_CHAIN where attempts are close together: its first `steps` steps, all at once in masks of up to 4 KB of text. Each operation takes a set:
@@ -317,13 +318,16 @@ typedef struct {
     uint8_t  must;                      /* seek: what `rare` would be; without one there is no match */
     uint8_t  seek;                      /* the step with words after a gap that are looked for instead of `rare`; 0: none */
     uint8_t  n, rare;                   /* a byte that every match has, at the first word or after it; 0xFF: none */
-    bool     lead;                      /* it begins with a run, and the word that is searched for is the second step */
+    uint8_t  lead;                      /* it begins with so many runs; the word that is searched for comes after them */
+    uint8_t  near_min, near[16], near_high;     /* that many bytes before the word have to be of these */
     uint32_t word_worth;                /* the same for `seek` */
     uint8_t  word_upto[16], word_high;  /* upto, upto_high for that */
     bool     check;                     /* what is before `seek` has no gap: it is looked at before going there */
-    bool     gaps;                      /* some step has a gap */
+    bool     gaps;                      /* some step has a gap, or `over` */
+    bool     over;
     bool     open, lines;               /* there is a run without a limit; no match has a \n in it */
     uint8_t  upto[16], upto_high;       /* all that can be from that word to `rare` */
+    uint8_t  other, other_step, other_off;          /* a second byte like `rare`, or 0xFF, and where in the chain it is: for where attempts fail, and it is far away */
     uint8_t  all[16];                   /* all that can be in a match, of ASCII */
     rx_batch_step v[];
 } rx_batch_chain;
@@ -349,7 +353,7 @@ typedef struct rx_batch_ {
     uint8_t  before, after;             /* \b there that has to be looked at: 1: ASCII, 2: Unicode. For words: see rx_batch_words */
     uint8_t  skip;                      /* begins with \b\w+, and \b is left out: only where a search starts within a word that matters. Same values */
     uint8_t  tail;                      /* the same with \w+\b at the end, and a search that ends within a word */
-    bool     starts;                    /* BATCH_CHAIN that begins with a run: it has to begin with one of `start` */
+    uint8_t  starts;                    /* BATCH_CHAIN that begins with a run: 1: it has to begin with one of `start`; 2: it begins at the first of those in it */
     uint32_t whole;                     /* BATCH_RUN: matches are whole words of at most so many characters; 0: no limit */
     uint8_t  start[16];
 } rx_batch;
@@ -364,6 +368,7 @@ enum { BATCH_REACH = BATCH_ITEMS * 4 };
 /* masks: kept from one call to the next, 0 at first: whether BATCH_CHAIN is to go on by masks. It begins with that after so many attempts that are
  * close together, rx_masks_after; tests set that to 1, which means at once and always. */
 extern uint32_t rx_masks_after;
+extern uint32_t rx_far_off;         /* how far away `other` has to be to go there; less in tests */
 size_t rx_batch_search(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n, size_t *unsure, uint8_t *masks);
 #endif
 
