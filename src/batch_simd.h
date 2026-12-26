@@ -669,6 +669,165 @@ static __attribute__((noinline)) size_t NAME(without)(const uint8_t *restrict p,
     return k;
 }
 
+/* Where the run ends that has its last byte before `pos`: masks of it from `low` on. */
+#if W == 16
+static inline size_t run_back(const uint64_t *restrict b, size_t pos, size_t low)
+{
+    while (pos > low) {
+        const size_t w = (pos - 1) / 64, k = (pos - 1) % 64;
+        const uint64_t out = ~b[w] << (63 - k);
+        if (out) { pos -= (size_t)__builtin_clzll(out); break; }
+        pos = w * 64;
+    }
+    return pos > low ? pos : low;
+}
+#endif
+/* The chain, by masks: every place where its first steps can end is found at once, a few operations for each 64 bytes, and only from there it
+ * goes back to where they begin. As there is one way to match, those that begin later do not end earlier. */
+static __attribute__((noinline)) size_t NAME(masked)(const rx_batch *restrict all, const uint8_t *restrict hay, const size_t at, size_t end, rx_match *restrict m, size_t n, size_t want, size_t *unsure, rx_span *restrict groups, size_t ngroups)
+{
+    const bool stay = rx_masks_after == 1;
+    size_t seen = 0, looked = 0;                /* attempts, in so many blocks */
+    enum { KEPT = 64, MOST = 64 };              /* blocks: before those looked at, and of those */
+    const rx_batch_chain *const restrict c = all->chain;
+    const rx_batch_masks *const restrict k = c->masks;
+    const size_t worth = k->worth / (W == 32 ? 1 : 4);       /* measured: with SSE masks take longer */
+    uint64_t bits[MASK_SETS][KEPT + MOST + 1], mark[MOST], high[MOST + 1], carry[MASK_OPS] = {0}, spill[MASK_SETS] = {0};
+    chain_runs runs;
+    size_t begin[BATCH_STEPS + 1], last = at, kept = 0, blocks = 8;
+    bool any_high = false;
+    for (uint32_t i = 0; i < c->n; i++) { runs.from[i] = runs.lost_from[i] = 1; runs.to[i] = runs.lost_to[i] = 0; }
+    for (uint32_t s = 0; s < k->nsets; s++) any_high = any_high || k->set[s].high != HIGH_NONE;
+    for (size_t base = at;;) {
+        const size_t left = end - base, nb = left / 64 + 1 < blocks ? left / 64 + 1 : blocks, whole = left / 64 < nb ? left / 64 : nb;
+        uint8_t rest[64] = {0};
+        uint64_t some = 0;
+        if (whole < nb) memcpy(rest, hay + base + whole * 64, left % 64);
+        const uint64_t here = whole < nb ? ((uint64_t)1 << left % 64) - 1 : 0;
+#define EACH(to, what) do { for (size_t j = 0; j < whole; j++) { const NAME(block) x = NAME(load)(hay + base + j * 64); (to)[j] = what; } \
+        if (whole < nb) { const NAME(block) x = NAME(load)(rest); (to)[whole] = what & here; } } while (0)
+        for (uint32_t s = 0; s < k->nsets; s++) {
+            uint64_t *const b = bits[s] + KEPT;
+            if (k->set[s].one) {
+                const V low = SET1(k->set[s].low), text = SET1(k->set[s].text);
+                for (size_t j = 0; j < nb; j++) {
+                    NAME(block) x = NAME(load)(j < whole ? hay + base + j * 64 : rest);
+                    for (size_t i = 0; i < 64 / W; i++) x.v[i] = EQ(OR(x.v[i], low), text);
+                    b[j] = NAME(bits)(x);
+                }
+                if (whole < nb) b[whole] &= here;
+            } else EACH(b, NAME(in)(x, k->set[s].set));
+        }
+        if (any_high) { EACH(high, NAME(bits)(x)); for (size_t j = 0; j < nb; j++) some |= high[j]; }
+        for (uint32_t s = 0; s < k->nsets && any_high; s++) {
+            uint64_t *const b = bits[s] + KEPT;
+            uint64_t over = spill[s];
+            spill[s] = 0;
+            if (!some || k->set[s].high == HIGH_NONE) continue;
+            if (k->set[s].high == HIGH_BYTES) { for (size_t j = 0; j < nb; j++) b[j] |= high[j]; continue; }
+            for (size_t j = 0; j < nb; j++) {
+                if (!high[j]) { b[j] |= over; over = 0; continue; }
+                const NAME(block) x = NAME(load)(j < whole ? hay + base + j * 64 : rest);
+                const uint64_t lead = NAME(leads)(x, k->set[s].more->lead);
+                uint64_t in = over;
+                if (!lead) over = 0;
+                else in = high_members(k->set[s].more, hay, base + j * 64, end, lead, &over);
+                if (k->set[s].counted && (in | over)) { *unsure = last; return n; }
+                b[j] |= in;
+            }
+            spill[s] = over;
+        }
+        uint64_t any = 1;
+        for (size_t j = 0; j < nb; j++) mark[j] = ~(uint64_t)0;
+        for (uint32_t o = 0; o < k->nops; o++) {
+            const uint64_t *const b = bits[k->op[o] & ~MASK_STAR] + KEPT;
+            uint64_t in = carry[o];
+            if (!any && !in) continue;
+            any = 0;
+            if (k->op[o] & MASK_STAR) {
+                for (size_t j = 0; j < nb; j++) {
+                    const uint64_t t = mark[j] & b[j], sum = t + b[j], r = sum + in;
+                    in = (uint64_t)(sum < t) | (uint64_t)(r < sum);
+                    mark[j] = (r | mark[j]) & ~b[j];
+                    any |= mark[j];
+                }
+            } else {
+                for (size_t j = 0; j < nb; j++) {
+                    const uint64_t t = mark[j] & b[j];
+                    mark[j] = t << 1 | in;
+                    in = t >> 63;
+                    any |= mark[j];
+                }
+            }
+            carry[o] = in;
+            if (o == k->probe) for (size_t j = 0; j < nb; j++) seen += (size_t)__builtin_popcountll(mark[j]);
+        }
+        const size_t first = (KEPT - kept) * 64;        /* that is where `bits` begin */
+        const size_t so_far = n;
+        for (size_t j = 0; j < nb && any; j++) for (uint64_t e = mark[j], from = base + j * 64; e; e &= e - 1) {
+            const size_t to = from + (size_t)__builtin_ctzll(e);
+            size_t s = to, z = to;
+            if (to > end) break;
+            if (to < last + k->shortest) {      /* the first that can be one */
+                const size_t skip = last + k->shortest - from;
+                if (skip >= 64) break;
+                e = (e & ~(uint64_t)0 << skip) | (uint64_t)1 << (skip - 1);        /* the loop takes the lowest away; skip is not 0, as to >= from */
+                continue;
+            }
+            for (uint32_t i = k->steps; i-- > 0;) {
+                const rx_batch_step *const v = &c->v[i];
+                const size_t len = v->words ? v->words->len[0] : v->max;
+                if (len) { if (s - last < len) goto next; s -= len; }
+                else {
+                    const size_t after = s;
+                    const size_t oldest = base - kept * 64;
+                    if (s > oldest) s = run_back(bits[k->of[i]], s + KEPT * 64 - base, first) + base - KEPT * 64;
+                    if (s <= oldest && s > last) {      /* what is before that has no masks any more */
+                        rx_batch_step all_of = *v;
+                        all_of.min = 0;
+                        while (s < after && (hay[s] & 0xC0) == 0x80) s++;       /* they can begin within a character */
+                        s = NAME(run_start)(&all_of, hay, last, s);
+                    }
+                    if (s < last) s = last;
+                    if (after - s < v->min) goto next;
+                }
+                begin[i] = s;
+            }
+            if (k->steps == c->n) begin[c->n] = to;
+            else if ((z = NAME(steps)(c, k->steps, hay, to, end, &runs, begin, false)) == RX_NONE) continue;
+            if (groups) {
+                rx_span *const g = groups + n * ngroups;
+                if (ngroups) g[0] = (rx_span){s, z};
+                for (size_t i = 1; i < ngroups; i++) {
+                    if (i >= all->ngroups || c->at[i][0].step < 0) { g[i] = (rx_span){RX_NONE, RX_NONE}; continue; }
+                    g[i] = (rx_span){begin[c->at[i][0].step] + c->at[i][0].off, begin[c->at[i][1].step] + c->at[i][1].off};
+                }
+            }
+            m[n++] = (rx_match){s, z, 0};
+            last = z;
+            if (n == want) { return n; }
+        next:;
+        }
+        if (whole < nb) return n;
+        looked += nb;
+        if (looked >= 64) {                     /* little to find: the other search is faster. Only where nothing has begun, so that it does not have to go back */
+            uint64_t begun = 0;
+            for (uint32_t o = 0; o < k->nops; o++) begun |= carry[o];
+            if (!begun && seen * worth < looked * 32 && !stay) {
+                *unsure = (base + nb * 64 < last ? last : base + nb * 64) | BY_MASKS;
+                return n;
+            }
+            if (!begun) { looked = 0; seen = 0; }
+        }
+        for (uint32_t s = 0; s < k->nsets; s++) if (k->set[s].run) memmove(bits[s], bits[s] + nb, KEPT * sizeof **bits);
+        kept = kept + nb < KEPT ? kept + nb : KEPT;
+        base += nb * 64;
+        blocks = blocks < MOST / 2 ? blocks * 2 : MOST;
+        if (n > so_far) { const size_t rest_of = (want - n) * nb / (n - so_far) + 2; if (rest_of < blocks) blocks = rest_of; }
+    }
+#undef EACH
+}
+
 /* Words. Every place where one can begin, by three of its bytes, is compared in full. many: more than BATCH_FEW; the vectors only tell
  * where one of a group of them can begin, and tables which. single: there is one, of 2 bytes or more. odd: see
  * rx_batch_words; what could have such a letter in it is left to the engines. bound: \b before or after. run: BATCH_PHRASE; mid: where
@@ -686,6 +845,9 @@ static ALWAYS size_t NAME(words)(const rx_batch *restrict all, const uint8_t *re
     size_t mark = at, had = 0;
     if (gaps && c->must != 0xFF && next_byte(hay, at, end, c->must) == RX_NONE) return 0;
     bool jump = link && c->rare != 0xFF;
+    const bool deep = link && c->n > 3;         /* else what matches takes no longer than by masks */
+    const uint32_t masks_after = link ? rx_masks_after : 0;
+    size_t tried = 0, since = at;               /* attempts, all of them, since the search was there */
     size_t sixteen = at;                        /* where the last 16 attempts that failed began */
     bool by_word = gaps && c->seek && !c->check;       /* jump to the next one of `seek`, not to the next `rare` */
     if (link) for (uint32_t i = 0; i < c->n; i++) { runs.from[i] = runs.lost_from[i] = 1; runs.to[i] = runs.lost_to[i] = 0; }
@@ -702,6 +864,15 @@ static ALWAYS size_t NAME(words)(const rx_batch *restrict all, const uint8_t *re
     #pragma GCC unroll 3
     for (uint32_t k = 0; k < 3; k++) { b[k] = SET1(q->byte[k]); f[k] = SET1(q->fold[k]); lo[k] = HALVES(q->lo[k]); hi[k] = HALVES(q->hi[k]); }
     for (; at < end && n < want && n + 64 <= cap; at += 64) {
+        if (link && !odd && c->masks && tried >= masks_after) {
+            if (at - since < tried * (c->masks->worth / (W == 32 ? 1 : 4)) && (by_word || !c->check || masks_after == 1)) {
+                const size_t from = at < end ? NAME(resume)(c, hay, last, at) : last;
+                *unsure = (from > last ? from : last) | BY_MASKS;
+                return n;
+            }
+            tried = 0;
+            since = at;
+        }
         if (link && jump && at >= rare_at) {    /* to where a match can begin that has the next rare byte in it */
             size_t z = by_word ? NAME(seek)(c->v[c->seek].words, hay, at, end) : next_byte(hay, at, end, c->rare);
             if (by_word && c->check) while (z != RX_NONE && !NAME(behind)(c, hay, last, at, z)) z = NAME(seek)(c->v[c->seek].words, hay, z + 1, end);
@@ -798,6 +969,7 @@ static ALWAYS size_t NAME(words)(const rx_batch *restrict all, const uint8_t *re
         for (; hit; hit &= hit - 1) {
             const size_t i = (size_t)__builtin_ctzll(hit), s = at + i;
             if (s < last) continue;
+            tried += deep;
             uint32_t w = 0;
             uint64_t left = single ? 1 : many ? by[0][p[i]] & by[1][p[i + 1]] & by[2][p[i + 2]] : which[i];
             if (many && !left) continue;
@@ -837,9 +1009,9 @@ static ALWAYS size_t NAME(words)(const rx_batch *restrict all, const uint8_t *re
             if ((run || link) && last >= at + 64) { at = last - 64; break; }
             if (link) continue;
         next:
-            if (link) failed++;
+            if (link) { failed++; tried += !deep; }
             if (gaps && failed % 16 == 0 && c->seek) {
-                if (by_word ? !jump : s - sixteen < 16 * 1024) { jump = by_word = true; rare_at = 0; tries = 0; skipped = 0; }      /* perhaps it is worth it here */
+                if (by_word ? !jump && !c->masks : s - sixteen < 16 * 1024) { jump = by_word = true; rare_at = 0; tries = 0; skipped = 0; tried = 0; since = s; }      /* perhaps it is worth it here */
                 sixteen = s;
             }
             if (link && failed == ATTEMPTS) {

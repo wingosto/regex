@@ -1086,6 +1086,10 @@ static void batches(void)
 static bool same_in_batches(const rx_regex *re, const rx_regex *vm, const char *text, size_t len, size_t cap, bool with)
 {
     enum { N = 6 };
+#if RX_BATCH
+    static uint32_t turn;                       /* every other time as much as can be by masks */
+    rx_masks_after = turn++ & 1 ? 1 : 16;
+#endif
     char *const hay = malloc(len + !len);
     rx_match *const m = malloc(cap * sizeof *m), s;
     rx_span *const g = malloc(cap * N * sizeof *g), want[N];
@@ -1101,6 +1105,9 @@ static bool same_in_batches(const rx_regex *re, const rx_regex *vm, const char *
     ok = ok && !rx_next(vm, cv, &slow, &s);
     rx_cache_free(c); rx_cache_free(cv);
     free(m); free(g); free(hay);
+#if RX_BATCH
+    rx_masks_after = 16;
+#endif
     return ok;
 }
 /* What random texts seldom have, at every place in a block: something that is not UTF-8 by itself, and matches right after a long gap. */
@@ -1959,6 +1966,57 @@ static void made_tails(void)
     CHECK(!RX_BATCH || chains > (size_t)patterns / 5);
 }
 
+/* What masks have trouble with: runs longer than what they keep, characters that go on in the next block, digits that are not ASCII, and going from
+ * the other search to them and back, where some match has begun. */
+static void by_masks(void)
+{
+    static const struct { const char *pat, *fail, *run, *end; } v[] = {{"([a-z]+) ([a-z]+) error", "ab cd ", "ab", " error"}, {"[a-z]+ error", "ab ", "error", " error"}, {"[a-z ]{3}-[a-z ]+-error", "ab -", "a -error", "-error"}, {"[a-z]+ [a-z]+ error", "ab cd ", "x", " a error"}, {"[a-z]* [a-z]* [a-z]*;", "ab cd -", "x", " a ;"},
+        {"([a-z]+)=([^;]*);", "ab =c ", "x y", ";"}, {"\"([a-z]+)\": ([0-9]+)", "\"ab\": \"cd\", ", " ", "\"ab\": 12"}, {"[0-9]{2}-[0-9]{2} [a-z]+ x", "12-34 ab ", "ab", "12-34 ab x"}, {"[^ ]+ [^ ]+ error", "ab cd ", "\xC3\xA9", " \xE2\x82\xAC error"},
+        {"([^=]+)=([^=]*)==", "a=b ", "\xF0\x9F\x98\x80", "=x=="}, {"[a-z\\x{e9}]+ [a-z\\x{e9}]+-", "ab cd ", "a\xC3\xA9", " \xC3\xA9-"}, {"-[a-z]{3,}-[a-z]+-", "-ab-c", "abc", "-abc-d-"}, {"[a-z]+ [a-z]+ (?:error|failed)", "ab cd ", "a", " b failed"},
+#if RX_WITH_UNICODE_PERL
+        {"\\w+ \\w+ error", "ab cd ", "\xD0\x96", " \xD0\x96z error"}, {"\\d{2}-\\d{2} \\w+ x", "12-34 ab ", "7", "-\xD9\xA3\xD9\xA4 ab x"}, {"\\d{2}-\\d{2} \\w+ x", "12-34 ab ", ".", "\xD9\xA3\xD9\xA4-12 ab x"}, {"\\d+ \\d+ x", "1 2 ", "\xD9\xA3", " 1 x"}, {"\\w+ \\w+ \\w+", "ab ", "a", " b c"},
+#endif
+        };
+    static const size_t around[] = {0, 1, 63, 64, 65, 500, 4000, 4096, 4200, 8192, 13000};
+    enum { ROOM = 3 * (4300 + 12000 + 13100 + 100) };
+    char *const hay = malloc(ROOM);
+    size_t wrong = 0;
+#if RX_BATCH && RX_WITH_AVX2
+    const int before = rx_avx2_known;
+#endif
+    for (size_t p = 0; p < sizeof v / sizeof *v; p++) {
+        rx_regex *re = make(v[p].pat, 0), *vm = make(v[p].pat, RX_PIKE_ONLY);
+        const size_t nf = strlen(v[p].fail), nr = strlen(v[p].run), ne = strlen(v[p].end);
+#ifdef RX_GUARD
+        for (int k = 0; k < 20; k++) {
+#else
+        for (int k = 0; k < 120; k++) {
+#endif
+            size_t len = 0;
+            for (uint32_t part = 1 + rnd(3); part-- > 0;) {
+                for (size_t n = around[rnd(8)] + rnd(70), i = 0; i < n; i += nf) { memcpy(hay + len, v[p].fail, nf); len += nf; }
+                if (!rnd(3)) for (size_t n = rnd(12000); n-- > 0;) hay[len++] = '.';        /* quiet */
+                if (rnd(4)) for (size_t n = around[rnd(11)] + rnd(70), i = 0; i < n; i += nr) { memcpy(hay + len, v[p].run, nr); len += nr; }
+                if (rnd(4)) { memcpy(hay + len, v[p].end, ne); len += ne; }
+            }
+            if (!rnd(4)) len -= rnd(6) % (len + 1);
+            if (len > ROOM) abort();
+#if RX_BATCH && RX_WITH_AVX2
+            rx_avx2_known = k & 2 ? 1 : before;
+#endif
+            const bool ok = same_in_batches(re, vm, hay, len, k % 5 ? 300 : 1 + rnd(5), k & 4);
+            if (!ok) printf("%s: wrong\n", v[p].pat);
+            wrong += !ok;
+        }
+        rx_free(re); rx_free(vm);
+    }
+#if RX_BATCH && RX_WITH_AVX2
+    rx_avx2_known = before;
+#endif
+    free(hay);
+    CHECK(!wrong);
+}
+
 /* Lists of up to 64 words and some more, by themselves and with something around them. */
 static void random_lists(void)
 {
@@ -2254,6 +2312,7 @@ int main(void)
     long_starts();
     random_tails();
     made_tails();
+    by_masks();
     random_lists();
 #if RX_WITH_UNICODE_CASE
     cut_words();

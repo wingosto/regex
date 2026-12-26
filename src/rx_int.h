@@ -289,7 +289,28 @@ typedef struct {
     uint8_t  gap;                       /* the words after it can also be in it: 1: the last place they fit, 2: the first */
 } rx_batch_step;
 typedef struct { int8_t step; uint8_t off; } rx_batch_edge;     /* so far into that step; step -1: the group is never there */
+/* BATCH_CHAIN where attempts are close together: its first `steps` steps, all at once in masks of up to 4 KB of text. Each operation takes a set:
+ * one more byte of it, or (MASK_STAR) as many as there are. */
+enum { MASK_SETS = 12, MASK_OPS = 40, MASK_STAR = 0x80 };
+struct rx_batch_;
 typedef struct {
+    uint8_t  nsets, nops, steps;
+    uint8_t  probe;                     /* the operation that finds the first word: what is left then are attempts of the other search */
+    uint32_t worth;                     /* attempts have to be closer together than this many bytes */
+    uint32_t shortest;                  /* no match has fewer bytes in those steps */
+    uint8_t  op[MASK_OPS], of[BATCH_STEPS];     /* of: the set of a run */
+    struct {
+        const struct rx_batch_ *more;   /* what is not ASCII, for high_members(); or NULL */
+        const rx_range *ranges;
+        uint32_t nranges;
+        bool     one;                   /* a byte: text, with `low` in it */
+        bool     counted;               /* its characters are counted, so none may have more than a byte */
+        bool     run;                   /* some run without a limit is of it */
+        uint8_t  text, low, high, set[16];
+    } set[MASK_SETS];
+} rx_batch_masks;
+typedef struct {
+    const rx_batch_masks *masks;        /* or NULL */
     const rx_batch_edge (*at)[2];       /* where groups begin and end */
     uint32_t worth;                     /* looking for `rare` has to skip so many bytes on average */
     uint32_t dense;                     /* where attempts fail closer together than this many bytes, the engines are faster */
@@ -307,7 +328,7 @@ typedef struct {
     rx_batch_step v[];
 } rx_batch_chain;
 typedef struct { uint8_t from; int8_t off; } rx_batch_place;    /* relative to where a match starts, ends, or its first run does */
-typedef struct {
+typedef struct rx_batch_ {
     uint8_t  kind, high;
     uint8_t  open, close;               /* BATCH_BETWEEN; BATCH_PAIR: close is what is between the runs; BATCH_PHRASE: what comes after the run, or 0xFF */
     bool     twin;                      /* open and close are the same, and no other ASCII byte can end it */
@@ -334,7 +355,10 @@ void rx_batch_plan(rx_ctx *x, const rx_hir *h, uint32_t ngroups, bool rare, bool
  * cannot tell from *unsure on. Only BATCH_FIXED, BATCH_WORDS, BATCH_PHRASE and BATCH_CHAIN are ever unsure. No match of the first two is longer than BATCH_REACH.
  * BATCH_CHAIN also is where that would take longer than the engines do, and may then have found some before it. */
 enum { BATCH_REACH = BATCH_ITEMS * 4 };
-size_t rx_batch_search(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n, size_t *unsure);
+/* masks: kept from one call to the next, 0 at first: whether BATCH_CHAIN is to go on by masks. It begins with that after so many attempts that are
+ * close together, rx_masks_after; tests set that to 1, which means at once and always. */
+extern uint32_t rx_masks_after;
+size_t rx_batch_search(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n, size_t *unsure, uint8_t *masks);
 #endif
 
 /* For rx_team_find: how far past where a match starts one has to look, at least; 0: that is not known, or matches can be empty. */

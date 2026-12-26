@@ -23,6 +23,7 @@ struct rx_regex {
 
 typedef struct { rx_dfa *d; uint32_t lo, hi; bool stays; } group;       /* the patterns lo to hi - 1. stays: see divide() */
 struct rx_cache {
+    uint8_t masks;                      /* see rx_batch_search */
     size_t near;                        /* rx_next_batch: how much the engines last did where masks could not tell */
     rx_dfa  *fwd, *rev, *set, *before;
     size_t   rest;                      /* bytes to search in groups before the DFA for all is tried again */
@@ -459,6 +460,7 @@ bool rx_cache_reset(rx_cache *c, const rx_regex *re)
     else { rx_back_free(c->back); c->back = NULL; }
     c->luck = (rx_luck){0};
     c->near = 0;
+    c->masks = 0;
     bool ok = c->pike && c->slots && (!re->use_back || c->back);
     ok &= fit_dfa(&c->set, re->use_dfa && re->all, &re->fwd, budget, true, re->aux.kind != PF_NONE);
     ok &= fit_dfa(&c->fwd, dfa, &re->fwd, budget, false, re->pf.kind != PF_NONE);
@@ -1007,7 +1009,7 @@ size_t rx_next_batch(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m, 
         enum { NEAR = 256, FAR = 1 << 14 };     /* where masks cannot tell, the engines do so much; more and more if it goes on like that */
         for (rx_input part = *in;;) {
             size_t unsure;
-            size_t k = rx_batch_search(&re->batch, &part, m, cap, groups, n, &unsure);
+            size_t k = rx_batch_search(&re->batch, &part, m, cap, groups, n, &unsure, &c->masks);
             const bool chain = re->batch.kind == BATCH_CHAIN;
             if ((!k || chain) && unsure != RX_NONE) {
                 const size_t most = chain ? (size_t)FAR << 4 : FAR;

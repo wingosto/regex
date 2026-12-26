@@ -592,6 +592,67 @@ static void add_step(uint8_t *set, uint8_t *high, const rx_batch_step *v)
     for (uint32_t i = 0; i < 16; i++) set[i] |= v->set[i];
     if (v->high) *high = HIGH_BYTES;
 }
+uint32_t rx_masks_after = 16;
+/* What of a chain can be done by masks: its first steps, as long as they are one word each, or runs of a fixed length or without a limit. NULL: less
+ * than two. `sharp`, as it goes back from where they end. */
+static const rx_batch_masks *plan_masks(rx_ctx *x, const rx_batch_step *v, uint32_t n)
+{
+    rx_batch_masks k = {0};
+    if (v[0].words && (v[0].words->before || v[0].words->after)) return NULL;
+    for (uint32_t i = 0; i < n; i++) {
+        const rx_batch_masks was = k;
+        const rx_batch_words *const w = v[i].words;
+        const bool star = !w && !v[i].max;
+        if (w ? w->n != 1 || w->odd : v[i].gap || (star ? i && !v[i].sharp : v[i].min != v[i].max)) break;
+        const uint32_t len = w ? w->len[0] : v[i].min;
+        bool full = len + star + k.nops > MASK_OPS;
+        for (uint32_t j = 0; j < (w ? len : 1) && !full; j++) {
+            uint32_t s = 0;
+            for (; s < k.nsets; s++) {
+                if (k.set[s].one != !!w) continue;
+                if (w ? k.set[s].text == w->v[0].text[j] && k.set[s].low == w->v[0].low[j]
+                      : !memcmp(k.set[s].set, v[i].set, sizeof v[i].set) && k.set[s].high == v[i].high && k.set[s].ranges == v[i].ranges && k.set[s].nranges == v[i].nranges) break;
+            }
+            if (s == MASK_SETS) { full = true; break; }
+            if (s == k.nsets) {
+                k.nsets++;
+                k.set[s].one = w;
+                if (w) { k.set[s].text = w->v[0].text[j]; k.set[s].low = w->v[0].low[j]; }
+                else { memcpy(k.set[s].set, v[i].set, sizeof v[i].set); k.set[s].high = v[i].high; k.set[s].ranges = v[i].ranges; k.set[s].nranges = v[i].nranges; }
+            }
+            if (w) k.op[k.nops++] = (uint8_t)s;
+            else {
+                for (uint32_t c = 0; c < len; c++) k.op[k.nops++] = (uint8_t)s;
+                if (star) k.op[k.nops++] = (uint8_t)(s | MASK_STAR);
+                k.of[i] = (uint8_t)s;
+                k.set[s].run = k.set[s].run || star;
+                k.set[s].counted = k.set[s].counted || len > 1 || !star;
+            }
+        }
+        if (full) { k = was; break; }
+        k.steps = (uint8_t)(i + 1);
+        k.shortest += len;
+        if (w && !k.probe) k.probe = (uint8_t)(k.nops - 1);
+    }
+    if (k.steps < 2) return NULL;
+    for (uint32_t s = 0; s < k.nsets; s++) {
+        if (k.set[s].one || k.set[s].high == HIGH_NONE || k.set[s].high == HIGH_BYTES) continue;
+        rx_batch *const more = rx_alloc(x, sizeof *more);
+        *more = (rx_batch){.high = k.set[s].high, .ranges = k.set[s].ranges, .nranges = k.set[s].nranges};
+        const bool ranges = more->high == HIGH_RANGES;
+        for (uint32_t i = 0; i < (ranges ? more->nranges : 1); i++) {
+            uint8_t a[4] = {0xC2}, b[4] = {0xF4};
+            if (ranges && more->ranges[i].hi < 0x80) continue;
+            if (ranges) { rx_utf8_encode(more->ranges[i].lo < 0x80 ? 0x80 : more->ranges[i].lo, a); rx_utf8_encode(more->ranges[i].hi, b); }
+            for (uint32_t l = a[0]; l <= b[0]; l++) more->lead[l & 15] |= (uint8_t)(1u << ((l >> 4) - 12));
+        }
+        k.set[s].more = more;
+    }
+    k.worth = 1200 / (3u * k.nsets + 2u * k.nops);      /* measured: that is about what 64 bytes take, by masks */
+    rx_batch_masks *const r = rx_alloc(x, sizeof *r);
+    *r = k;
+    return r;
+}
 static uint8_t plan_chain(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t (*at)[2], bool fast, rx_batch *q)
 {
     parts t = {.x = x, .ngroups = ngroups, .at = at};
@@ -701,6 +762,7 @@ static uint8_t plan_chain(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t 
     for (uint32_t i = lead; c->rare != 0xFF && i <= last; i++) add_step(c->upto, &c->upto_high, &v[i]);
     for (uint32_t i = 0; i < n; i++) { add_step(c->all, &high, &v[i]); c->open = c->open || (!v[i].words && !v[i].max); }
     c->lines = !set_has(c->all, '\n');
+    if (!gaps) c->masks = plan_masks(x, c->v, n);
     q->chain = c;
     return BATCH_CHAIN;
 }
@@ -801,6 +863,7 @@ static RX_COLD uint64_t invalid(const uint8_t *hay, size_t begin, size_t at, siz
     return high & ~ok;
 }
 
+#define BY_MASKS ((size_t)1 << (8 * sizeof(size_t) - 1))    /* in *unsure: go on from there, by masks */
 /* After so many blocks without a byte that every match has, looks for just that byte, which is faster. */
 enum { IDLE = 8 };
 static size_t next_byte(const uint8_t *hay, size_t at, size_t end, uint8_t b)
@@ -967,18 +1030,43 @@ static size_t by_length(const rx_batch *restrict q, const uint8_t *restrict hay,
     return n;
 }
 
-static __attribute__((noinline)) size_t chain_search(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n, size_t *unsure)
+static size_t masked(const rx_batch *q, const rx_input *in, size_t at, rx_match *m, size_t k, size_t cap, rx_span *groups, size_t n, size_t *unsure)
 {
-    *unsure = RX_NONE;
+#if RX_WITH_AVX2
+    if (rx_avx2()) return masked_32(q, in->hay, at, in->end, m, k, cap, unsure, groups, n);
+#endif
+    return masked_16(q, in->hay, at, in->end, m, k, cap, unsure, groups, n);
+}
+static size_t by_words(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n, size_t *unsure)
+{
 #if RX_WITH_AVX2
     if (rx_avx2()) return q->chain->gaps ? gapped_32(q, in->hay, in->start, in->end, in->len, m, cap, groups, n, unsure) : chains_32(q, in->hay, in->start, in->end, in->len, m, cap, groups, n, unsure);
 #endif
     if (q->chain->gaps) return gapped_16(q, in->hay, in->start, in->end, in->len, m, cap, groups, n, unsure);
     return chains_16(q, in->hay, in->start, in->end, in->len, m, cap, groups, n, unsure);
 }
-size_t rx_batch_search(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n, size_t *unsure)
+static __attribute__((noinline)) size_t chain_search(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n, size_t *unsure, uint8_t *masks)
 {
-    if (q->kind == BATCH_CHAIN) return chain_search(q, in, m, cap, groups, n, unsure);
+    size_t k = 0, at = in->start;
+    *unsure = RX_NONE;
+    for (rx_input part = *in;;) {
+        if (!*masks) {
+            k += by_words(q, &part, m + k, cap - k, groups ? groups + k * n : NULL, n, unsure);
+            if (*unsure == RX_NONE || !(*unsure & BY_MASKS)) return k;
+            at = *unsure & ~BY_MASKS;
+            *unsure = RX_NONE;
+            *masks = 1;
+        }
+        k = masked(q, in, at, m, k, cap, groups, n, unsure);
+        if (*unsure == RX_NONE || !(*unsure & BY_MASKS)) return k;
+        part.start = *unsure & ~BY_MASKS;       /* and back, as there is little here */
+        *unsure = RX_NONE;
+        *masks = 0;
+    }
+}
+size_t rx_batch_search(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n, size_t *unsure, uint8_t *masks)
+{
+    if (q->kind == BATCH_CHAIN) return chain_search(q, in, m, cap, groups, n, unsure, masks);
     enum { MIDS = 256, RAW = 128 };
     size_t mids[MIDS], k = 0;
     rx_match few[SMALL + DENSE], raw[RAW + SLACK];

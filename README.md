@@ -244,36 +244,44 @@ Batches of 256 against `find_iter` of the crate (which has no batches), MB/s on 
 | chain, call | `\w+\(\w+\)`, in real files | 9504 | 768 | 12.4 | 8.2 |
 | chain, error on unicode, groups | `error (\w+) (\w+)` | 4688 | 1842 | 2.5 | 2.3 |
 | chain, absent | `Sherlock \w+ [a-z]+` | 52825 | 37349 | 1.4 | 1.0 |
-| gap, absent | `error.*kangaroo` | 51150 | 2795 | 18.3 | 20.3 |
-| gap, name, url | `"name".*?"url": "https://[^"]*"` | 2902 | 408 | 7.1 | 3.2 |
-| gap, name = .*word | `name = .*word`, in real files | 15180 | 3958 | 3.8 | 5.0 |
-| gap, date .*timeout | `\d{4}-\d{2}-\d{2} .*timeout` | 1535 | 420 | 3.7 | 3.4 |
-| gap, (?i) | `(?i)error.*timeout` | 3383 | 1454 | 2.3 | 1.9 |
-| gap, name, text | `"name": ".*?", "text"` | 2994 | 1723 | 1.7 | 0.8 |
-| gap, error.*timeout | `error.*timeout` | 3371 | 2075 | 1.6 | 1.7 |
-| gap, error.*?timeout | `error.*?timeout` | 3403 | 2251 | 1.5 | 1.5 |
-| gap, 3 words | `error.*cache.*peer` | 3101 | 2694 | 1.2 | 1.2 |
-| last, 2 \w+ absent | `(\w+) (\w+) kangaroo` | 48601 | 713 | 68.2 | 51.5 |
-| last, \d+ \w+ error | `\d+ \w+ error` | 3481 | 678 | 5.1 | 1.4 |
-| last, json url | `"\w+": "\w+", "url"` | 5540 | 1666 | 3.3 | 3.0 |
-| last, date error | `\d{4}-\d{2}-\d{2} error` | 3728 | 1460 | 2.6 | 2.1 |
-| last, 2 \w+ error | `(\w+) (\w+) error`, frequent | 795 | 560 | 1.4 | 1.1 |
-| last, date absent | `\d{4}-\d{2}-\d{2} kangaroo` | 48045 | 35040 | 1.4 | 25.8 |
-| last, 3 \w+ error | `(\w+) (\w+) (\w+) error`, frequent | 750 | 566 | 1.3 | 1.1 |
-| last, call sizeof | `\w+\(\w+, sizeof`, in real files | 35306 | 31023 | 1.1 | 3.4 |
-| list, 20 words | 20 frequent words | 1836 | 106 | 17.3 | 11.5 |
-| list, 10 words | 10 frequent words | 2695 | 428 | 6.3 | 5.2 |
-| list, \b 12 | `\b(?:12 words)\b` | 1809 | 169 | 10.7 | 7.1 |
-| list, (?i) 12 | `(?i)` and 12 words | 2219 | 219 | 10.1 | 9.2 |
-| list, 12 on unicode | 12 words | 3080 | 302 | 10.2 | 7.0 |
-| list, 12 \w+ | `(?:12 words) \w+` | 1190 | 188 | 6.3 | 3.6 |
-| list, json fields | `"(?:id\|name\|...)": `, 10 names | 5424 | 861 | 6.3 | 4.5 |
-| list, 49 names, 1 | 49 names that do not occur, and `timeout` | 7413 | 1201 | 6.2 | 4.1 |
-| list, C words | 15 words, in real files | 1861 | 826 | 2.3 | 2.3 |
-| list, 50 absent | 50 names | 15489 | 11612 | 1.3 | 1.4 |
-| list, codes, absent | `E1001\|E1002\|...`, 20 | 57221 | 57378 | 1.0 | 1.0 |
-| list, 10 absent | 10 names | 15822 | 20282 | 0.8 | 1.0 |
+| gap, absent | `error.*kangaroo` | 43828 | 2015 | 21.1 | 13.8 |
+| gap, name, url | `"name".*?"url": "https://[^"]*"` | 1546 | 288 | 5.9 | 5.0 |
+| gap, name = .*word | `name = .*word`, in real files | 12424 | 2827 | 4.4 | 3.1 |
+| gap, date .*timeout | `\d{4}-\d{2}-\d{2} .*timeout` | 970 | 301 | 3.2 | 2.5 |
+| gap, (?i) | `(?i)error.*timeout` | 2740 | 1061 | 2.5 | 1.9 |
+| gap, name, text | `"name": ".*?", "text"` | 2330 | 1232 | 2.0 | 1.3 |
+| gap, error.*timeout | `error.*timeout` | 2637 | 1383 | 1.7 | 1.5 |
+| gap, error.*?timeout | `error.*?timeout` | 2565 | 1624 | 1.6 | 1.2 |
+| gap, 3 words | `error.*cache.*peer` | 2462 | 1878 | 1.2 | 0.9 |
+| last, 2 \w+ absent | `(\w+) (\w+) kangaroo` | 41040 | 578 | 71.8 | 48.4 |
+| last, \d+ \w+ error | `\d+ \w+ error` | 2525 | 559 | 4.5 | 3.1 |
+| last, json url | `"\w+": "\w+", "url"` | 4434 | 1458 | 3.0 | 1.6 |
+| last, date error | `\d{4}-\d{2}-\d{2} error` | 2826 | 1041 | 2.8 | 2.1 |
+| last, 2 \w+ error | `(\w+) (\w+) error`, frequent | 1980 | 437 | 4.8 | 1.8 |
+| last, date absent | `\d{4}-\d{2}-\d{2} kangaroo` | 40564 | 28669 | 1.5 | 1.0 |
+| last, 3 \w+ error | `(\w+) (\w+) (\w+) error`, frequent | 1985 | 460 | 4.3 | 2.3 |
+| last, call sizeof | `\w+\(\w+, sizeof`, in real files | 29392 | 28611 | 1.1 | 0.7 |
+| masks, \w+ \d+ | `\w+ \d+`, absent | 5478 | 562 | 9.4 | 3.8 |
+| masks, 2 \w+ and ( | `(\w+) (\w+)\(`, absent, in real files | 4115 | 565 | 7.5 | 3.3 |
+| masks, 3 \w+ | `(\w+) (\w+) (\w+)` | 414 | 139 | 2.8 | 2.5 |
+| masks, unicode | `(\w+) (\w+) error`, frequent | 811 | 500 | 1.7 | 1.2 |
+| masks, json number | `"(\w+)": (\d+)` | 1017 | 1135 | 1.1 | 0.7 |
+| list, 20 words | 20 frequent words | 1427 | 63 | 17.2 | 15.2 |
+| list, 10 words | 10 frequent words | 1977 | 258 | 6.1 | 5.4 |
+| list, \b 12 | `\b(?:12 words)\b` | 1402 | 113 | 10.0 | 9.3 |
+| list, (?i) 12 | `(?i)` and 12 words | 1395 | 167 | 9.6 | 9.1 |
+| list, 12 on unicode | 12 words | 2434 | 232 | 10.9 | 8.8 |
+| list, 12 \w+ | `(?:12 words) \w+` | 939 | 120 | 7.6 | 6.2 |
+| list, json fields | `"(?:id\|name\|...)": `, 10 names | 4282 | 634 | 6.3 | 4.9 |
+| list, 49 names, 1 | 49 names that do not occur, and `timeout` | 5471 | 871 | 6.7 | 4.7 |
+| list, C words | 15 words, in real files | 1300 | 612 | 2.3 | 2.0 |
+| list, 50 absent | 50 names | 12505 | 9206 | 1.4 | 0.7 |
+| list, codes, absent | `E1001\|E1002\|...`, 20 | 47340 | 47340 | 1.0 | 0.9 |
+| list, 10 absent | 10 names | 12494 | 15558 | 0.8 | 0.4 |
 | batch, email, no shape | `[a-z0-9.]+@[a-z0-9.]+\.[a-z]{2,4}` | 22502 | 22562 | 1.0 | 0.9 |
+
+The rows `gap`, `last`, `masks` and `list` were measured later than the others, on 2026-12-26, with the laptop running more slowly: compare ratios, not speeds. Until then the last column of `gap`, `last` and some of `list`
+was wrong: it had the ratio to the version before.
 
 So it is about 10 times as fast or more where matches are frequent and the pattern is simple, and not elsewhere: a pattern that is searched for by a rare byte or literal already
 goes at a speed that is close to what memory and vectors allow, in Rust too.
@@ -297,7 +305,14 @@ take over for a while, so such a pattern is about as fast as with `rx_next`.
 
 Before that, if 16 attempts fail within 16 KB, the longest word after the first is looked for instead (`seek`), as in `\d{4}-\d{2}-\d{2} error` or `(\w+) (\w+) error`. From where it is the search goes back over what has to
 come before it (`behind`), at most 256 bytes, as the same text could otherwise be looked at for every such word, and goes on from there only if that can be a match. If the word is rare that is as fast as searching for the word;
-if it is frequent, there is little to gain. Not done from the start, as that made `\w+: \w+ timeout` 12 times slower: there `: ` is rare, and the word is not. `"id": \d+, "name": "[^"]*"` lost 6 to 8% with this, others at most 5%, which is mostly noise.
+if it is frequent, there is little to gain, and masks take over (see below). Not done from the start, as that made `\w+: \w+ timeout` 12 times slower: there `: ` is rare, and the word is not. `"id": \d+, "name": "[^"]*"` lost 6 to 8% with this, others at most 5%, which is mostly noise.
+
+Where attempts are close together, as with `(\w+) (\w+) error` or `\w+ \d+` in plain text, `masked` finds all places where the first parts can end at once: up to 4 KB of text become one mask for each class or letter, all possible
+starts go through them together, with a shift for a letter and an addition with carry for a run, and only from the ends that are left it goes back to where they begin. That is for single words, runs without
+a limit and runs of a fixed length; what follows is checked as before. It begins after 16 attempts if they were closer together than the masks for that pattern cost (`worth`), and stops where there is little to find;
+from one batch to the next that is remembered in the cache. Compared with before: 3.5 for `(\w+) (\w+) error`, 7.5 for `\w+ \d+` that does not occur, 1.4 for `(\w+) (\w+) (\w+)`, where nearly every attempt matches and
+going back takes most of the time, 1.3 for JSON; `error (\w+) (\w+)` lost 5 to 7%. With SSE masks take longer, so it begins later: 1.7 to 3 for the first two, but `"(\w+)": (\d+)` runs at 0.7 to 0.9 of what it did. Tests set
+`rx_masks_after` to 1, which means always (`by_masks()` in `tests/features.c`).
 
 Where the engines take over, they have to start where the run before the first word begins, not where the last attempt failed (`resume`). At first they did not, and `[a-z]+ error` lost the beginning of a match such as
 `errorerrorerror error` if the run was long (`long_starts()` in `tests/features.c`).
