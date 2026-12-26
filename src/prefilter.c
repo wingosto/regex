@@ -2,13 +2,8 @@
  *
  * All of them give the leftmost occurrence and, of the literals that match there, the first in the
  * list. So for a pattern that is nothing but literals, what they find is the match itself.
- * The x86-64-v2 that build.ps1 asks for has SSSE3; without it Aho-Corasick stands in for Teddy. AVX2 is used if the
- * processor turns out to have it. */
-#include "rx_config.h"
-#if !RX_WITH_STD
-#define _MM_MALLOC_H_INCLUDED           /* GCC's header would include stdlib.h for something we do not use */
-#endif
-#include <immintrin.h>
+ * Teddy needs V16_SHUFFLE, which 64-bit ARM has and the x86-64-v2 that the build scripts ask for; without it Aho-Corasick stands in.
+ * AVX2 is used if the processor turns out to have it. */
 #include "rx_int.h"
 
 #define NIL UINT32_MAX
@@ -34,7 +29,7 @@ static inline bool same(const uint8_t *a, const uint8_t *b, size_t n)
  * passes for every byte is compared in full. Tables past nmask let everything pass. */
 enum { TEDDY_LITS = 64, TEDDY_LEN = 256, TEDDY_THIN = 16 };
 
-#ifdef __SSSE3__
+#ifdef V16_SHUFFLE
 static uint32_t teddy_verify(const rx_prefilter *p, const uint8_t *hay, size_t at, size_t end, uint32_t buckets)
 {
     uint32_t best = NIL;
@@ -66,25 +61,24 @@ static size_t teddy_rest(const rx_prefilter *p, const uint8_t *restrict hay, siz
 
 #define NAME(x)     x##_16
 #define W           16
-#define V           __m128i
-#define LOAD(p)     _mm_loadu_si128((const __m128i *)(const void *)(p))
-#define STORE(p, x) _mm_storeu_si128((__m128i *)(void *)(p), (x))
-#define SET1(b)     _mm_set1_epi8((char)(b))
-#define EQ(a, b)    _mm_cmpeq_epi8((a), (b))
-#define OR(a, b)    _mm_or_si128((a), (b))
-#define AND(a, b)   _mm_and_si128((a), (b))
-#define BITS(x)     (uint32_t)_mm_movemask_epi8(x)
-#ifdef __SSSE3__                        /* without it no Teddy, not even with AVX2: that needs the smaller one too */
-#define WITH_TEDDY
+#define V           rx_v16
+#define LOAD(p)     V16_LOAD(p)
+#define STORE(p, x) V16_STORE(p, x)
+#define SET1(b)     V16_SET1(b)
+#define EQ(a, b)    V16_EQ(a, b)
+#define OR(a, b)    V16_OR(a, b)
+#define AND(a, b)   V16_AND(a, b)
+#define BITS(x)     V16_BITS(x)
+#define ANY(x)      V16_ANY(x)
+#ifdef V16_SHUFFLE                      /* without it no Teddy, not even with AVX2: that needs the smaller one too */
 #define HALVES(p)   LOAD(p)
-#define SHUFFLE(t, i) _mm_shuffle_epi8((t), (i))
-#define HIGH(x)     _mm_srli_epi16((x), 4)
+#define SHUFFLE(t, i) V16_SHUFFLE(t, i)
+#define HIGH(x)     V16_HIGH(x)
 #endif
 #include "simd.h"
 
 #if RX_WITH_AVX2
-#pragma GCC push_options
-#pragma GCC target("avx2,bmi,lzcnt")
+RX_AVX2_BEGIN
 #define NAME(x)     x##_32
 #define SMALLER(x)  x##_16
 #define W           32
@@ -96,13 +90,14 @@ static size_t teddy_rest(const rx_prefilter *p, const uint8_t *restrict hay, siz
 #define OR(a, b)    _mm256_or_si256((a), (b))
 #define AND(a, b)   _mm256_and_si256((a), (b))
 #define BITS(x)     (uint32_t)_mm256_movemask_epi8(x)
-#ifdef WITH_TEDDY                       /* not __SSSE3__: the target above defines that */
+#define ANY(x)      BITS(x)
+#ifdef V16_SHUFFLE
 #define HALVES(p)   _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(const void *)(p)))
 #define SHUFFLE(t, i) _mm256_shuffle_epi8((t), (i))
 #define HIGH(x)     _mm256_srli_epi16((x), 4)
 #endif
 #include "simd.h"
-#pragma GCC pop_options
+RX_AVX2_END
 
 #define BEST(f, ...) (rx_avx2() ? f##_32(__VA_ARGS__) : f##_16(__VA_ARGS__))
 #else
@@ -112,7 +107,7 @@ static size_t teddy_rest(const rx_prefilter *p, const uint8_t *restrict hay, siz
 size_t rx_find_bytes(const uint8_t *hay, size_t at, size_t end, const uint8_t *three) { return BEST(find_bytes, hay, at, end, three); }
 /* noipa: find_bytes_32 ends with vzeroupper. When GCC (16.1, -fipa-ra) sees that it leaves ymm6 and up alone otherwise, it keeps vectors
  * there across the call, and they lose their upper halves. The callers are in AVX2 code. */
-__attribute__((noinline, noipa)) size_t rx_find_far(const uint8_t *hay, size_t at, size_t end, uint8_t b)
+RX_NOIPA size_t rx_find_far(const uint8_t *hay, size_t at, size_t end, uint8_t b)
 {
     return at < end ? BEST(find_bytes, hay, at, end, (const uint8_t[3]){b, b, b}) : RX_NONE;
 }
@@ -179,7 +174,7 @@ static void build_long(rx_ctx *x, rx_prefilter *p)
 
 static bool build_teddy(rx_ctx *x, rx_prefilter *p)
 {
-#ifndef __SSSE3__
+#ifndef V16_SHUFFLE
     return false;
 #endif
     if (p->nlits > TEDDY_LITS || p->max_len > TEDDY_LEN) return false;
@@ -347,7 +342,7 @@ static inline size_t find(const rx_prefilter *p, const uint8_t *hay, size_t at, 
     case PF_LIT: return BEST(find_lit, p, hay, at, end);
     case PF_LONG: return find_long(p, hay, at, end);
     case PF_SET: while (at < end && !p->set[hay[at]]) at++; return at < end ? at : RX_NONE;
-#ifdef __SSSE3__
+#ifdef V16_SHUFFLE
     case PF_TEDDY: return BEST(find_teddy, p, hay, at, end, which);
 #endif
     default: return find_ac(p, hay, at, end, false, which);

@@ -59,7 +59,7 @@
 #define RX_WITH_BATCH RX_WITH_ENGINES
 #endif
 
-/* Several threads in rx_team_find: those of Windows, or pthreads. Without this it uses the calling one. */
+/* Several threads in rx_team_find: those of Windows, or pthreads elsewhere. Without this it uses the calling one. */
 #ifndef RX_WITH_THREADS
 #if defined RX_WITH_STD && !RX_WITH_STD
 #define RX_WITH_THREADS 0
@@ -68,8 +68,16 @@
 #endif
 #endif
 
+/* Vectors: SSE on x86-64, NEON on 64-bit ARM. Without them, as on other processors, there is plain C in their place, and RX_WITH_BATCH and
+ * the search for several literals at once are left out. */
+#ifndef RX_WITH_SIMD
+#define RX_WITH_SIMD 1
+#endif
 /* AVX2 for that and for searches for literals, where the processor has it; that is found out at run time. */
-#ifndef RX_WITH_AVX2
+#if !RX_WITH_SIMD || !defined __x86_64__
+#undef RX_WITH_AVX2
+#define RX_WITH_AVX2 0
+#elif !defined RX_WITH_AVX2
 #define RX_WITH_AVX2 1
 #endif
 

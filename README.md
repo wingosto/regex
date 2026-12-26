@@ -49,9 +49,38 @@ Three headers, one per upstream crate:
 | `rx_automata.h` | `regex-automata` | the engines by themselves: DFAs built ahead of time, minimized, saved and loaded in either byte order; lazy DFAs; overlapping matches; feeding text byte by byte; Pike VM, backtracker, one-pass; prefilters; NFAs built by hand |
 | `rx_syntax.h` | `regex-syntax` | parsing to an AST or HIR, walking, building and printing them; literal extraction; class operations; UTF-8 ranges |
 
- `bin\rx.exe PATTERN [FILE]` tries a pattern from the command line.
+ `rx PATTERN [FILE]` tries a pattern from the command line (`bin\rx.exe` or `build/cmake/rx`).
 
 ## Build and test
+
+It runs on Windows, Linux and macOS, on x86-64 and 64-bit ARM (Apple's processors among them), with GCC or clang; on Windows those of MinGW-w64, not
+Visual C++. With CMake, on all of them:
+
+```sh
+cmake -S . -B build/cmake -DCMAKE_BUILD_TYPE=Release       # on Windows add -G Ninja -DCMAKE_C_COMPILER=gcc
+cmake --build build/cmake --parallel
+ctest --test-dir build/cmake --parallel 4
+cmake --install build/cmake --prefix /usr/local            # if you like: librx.a, the headers and the program
+```
+
+| option | |
+|---|---|
+| `-DRX_DEFINE="RX_WITH_UNICODE=0;RX_WITH_FULL_DFA=0"` | leave parts out, see below |
+| `-DRX_SANITIZE=address,undefined` or `thread` | with the compiler's sanitizers (MinGW has none) |
+| `-DRX_GUARD=ON` | stop on any access past an allocation or after a free, without them (`tests/guard.c`); slow: `-DRX_FUZZ=60` |
+| `-DRX_WERROR=ON` | stop at warnings |
+
+In your own CMake project `add_subdirectory(regex)` and `target_link_libraries(yours PRIVATE rx::rx)` are enough. Without CMake, compile all of `src/*.c`:
+
+```sh
+cc -std=c17 -O2 -march=x86-64-v2 -c src/*.c && ar rcs librx.a *.o       # on ARM without -march; programs need -pthread
+```
+
+Do not forget `-march=x86-64-v2` (or higher) on x86-64: without it many of the fast ways are left out. AVX2 is used where there is one in any case.
+
+`.github/workflows/test.yml` builds and tests all this on GitHub.
+
+On Windows there are also the scripts that this was developed with; the assembly stages of the pipeline and the comparison with Rust are only there:
 
 ```powershell
 .\build.ps1                 # -> bin\rx.exe, build\c\*
@@ -65,7 +94,7 @@ Three headers, one per upstream crate:
 .\build\c\cores.exe FILES [ms] [KB]       # rx_team_find with 1 to 16 threads; FILES: see tests\cores.c
 .\tests\rust\run.ps1 [-Upstream dir] [-Seed n] [-Scale n]      # against the Rust crates; needs Rust
 .\build.ps1 -Name small -Define RX_WITH_UNICODE=0,RX_WITH_FULL_DFA=0      # -> build\small: leave parts out
-.\tests\builds.ps1 [-Only names]         # 24 such builds, and what can be tested of each
+.\tests\builds.ps1 [-Only names]         # 25 such builds, and what can be tested of each
 ```
 
 What can be left out, like the Cargo features of the crates, is in `src\rx_config.h`. Whatever includes the headers must
@@ -78,7 +107,8 @@ be compiled with the same switches as the library.
 | `BATCH` | as `ENGINES` | the fast ways of `rx_next_batch`; without them it does the same, at the speed of `rx_next` |
 | `THREADS` | as `STD` | the threads of `rx_team_find`, from Windows or pthreads; without them it uses the calling one |
 | `LOGGING` | 0 | messages for `rx_set_logger`. Without it they leave nothing in the code |
-| `AVX2` | 1 | literal searches and `rx_next_batch` with AVX2 where the processor has it, else SSE |
+| `AVX2` | 1 on x86-64 | literal searches and `rx_next_batch` with AVX2 where the processor has it, else SSE |
+| `SIMD` | 1 | SSE on x86-64, NEON on 64-bit ARM. Without it, and on other processors, plain C does the same; then there is no `BATCH` and several literals are looked for more slowly |
 | `STD` | 1 | 0: needs only `memcpy`, `memmove`, `memset`, `memcmp` and three memory functions that you provide |
 
 `bin\rx.exe` is 432 KB with everything; with only the Pike VM and no tables it is 160 KB, stripped as well.
@@ -89,6 +119,7 @@ be compiled with the same switches as the library.
 |---|---|
 | `suite` | upstream's own test suite (`tests/testdata`, 1198 tests), each under 9 engine configurations |
 | `features` | what holds in every build, whatever was left out; options read back; caches and engines used again; `RX_SHRINK`; escaping; messages |
+| `vec` | each operation on vectors against a plain loop: the one part that differs from processor to processor |
 | `unit` | error codes and positions, limits, groups, sets, replacement, splitting, escaping, Unicode classes, choice of strategy, lazy regexes and pools across threads |
 | `automata` | that suite again on each engine by itself, with the spans of overlapping matches; upstream's literal extraction tests; AST and HIR printing; every NFA of the suite rebuilt by hand; accelerated tables against plain ones; damaged tables |
 | `fuzz` | random patterns: every engine configuration, table and printed HIR against the plain Pike VM |
@@ -126,6 +157,7 @@ in the Rust crate ("should find a match"), found with the set `(?i:ſ)`, `\b{end
 | `automata.c` | the rest of `rx_automata.h` |
 | `util.c` | pools, one-time initialization, printing raw bytes, messages |
 | `rx_config.h`, `rx_port.h` | what to build in; what the library needs from the C library |
+| `rx_vec.h` | vectors of 16 bytes for SSE, NEON and plain C: all that depends on the processor, but for the AVX2 in `prefilter.c` and `batch.c` |
 | `regex.c` | API, engine choice, iteration, replacement |
 
 Capture groups: if the one-pass DFA can do it all, it does; or the DFA finds the match, then the one-pass DFA fills in the groups if the pattern
@@ -152,7 +184,8 @@ asked 174,534 cases, with the same result.)
 - Working small DFAs out in full is off unless asked for (`RX_FULL_DFA`), as in the `regex` crate, where it takes
   the feature `perf-dfa-full`. `regex-automata` by itself does it by default. Here it was no faster than the lazy
   DFA, and took longer to compile.
-- x86-64 only, as the SIMD code has no other version; upstream runs anywhere. Only built and tested on Windows with GCC.
+- 64-bit little-endian systems with GCC or clang; upstream runs anywhere. The vectors (`src/rx_vec.h`) are SSE and AVX2 on x86-64 and NEON on ARM, and
+  plain C elsewhere. All measurements here are from Windows on x86-64; the speed on ARM has not been measured.
 - Unicode 18, where the released crates have 16.
 - Size limits count this library's bytes, so patterns near a limit may compile in one and not in the other.
 - The one-pass DFA also takes `\b{start}`, `\b{end}` and their half forms.

@@ -546,7 +546,7 @@ static void tight_runs(void)
         const rx_options o = {.flags = RX_BYTES | RX_NO_UNICODE}, small = {.flags = o.flags, .dfa_cache = 1}, pike = {.flags = o.flags | RX_PIKE_ONLY};
         rx_str p[3];
         rx_regex *re[2];
-        rx_nfa *f, *b;
+        rx_nfa *f, *b = NULL;
         for (size_t k = 0; k < 3; k++) p[k] = (rx_str){sets[i][k], strlen(sets[i][k])};
         CHECK(!rx_compile_set(p, 3, &small, &re[0], NULL) && !rx_compile_set(p, 3, &pike, &re[1], NULL));
         CHECK(!rx_nfa_new(p, 3, &o, false, &f, NULL) && !rx_nfa_new(p, 3, &o, true, &b, NULL));
@@ -836,7 +836,7 @@ static void runs(void)
 #if RX_WITH_ONEPASS
     /* the shortest match, in the middle of what would be a run */
     rx_nfa *f;
-    rx_vm *vm;
+    rx_vm *vm = NULL;
     rx_match m;
     rx_input in = rx_input_of("abcdefghijklmnopqrstuvwxyz=", 27);
     CHECK(!rx_nfa_new(&(rx_str){"([a-z]+)", 8}, 1, NULL, false, &f, NULL) && !rx_vm_new(f, RX_VM_ONEPASS, NULL, &vm));
@@ -945,7 +945,7 @@ static void backwards(void)
     for (size_t i = 0; i < sizeof pats / sizeof *pats; i++) {
         const rx_str p = {pats[i], strlen(pats[i])};
         const rx_options o = {.flags = RX_BYTES | RX_EMPTY_ANYWHERE};
-        rx_nfa *f, *r;
+        rx_nfa *f, *r = NULL;
         rx_vm *vm;
         CHECK(!rx_nfa_new(&p, 1, &o, false, &f, NULL) && !rx_nfa_new(&p, 1, &o, true, &r, NULL) && !rx_vm_new(f, RX_VM_PIKE, &(rx_vm_options){.all = true}, &vm));
         rx_dfa *d = rx_dfa_new(NULL, r, i % 2 ? 0 : 1 << 20, true, false, NULL, true);
@@ -1619,7 +1619,7 @@ static void words_and(const char *shape, int kind)
         }
         rx_cache *c = rx_cache_new(re), *cv = rx_cache_new(vm);
         for (int k = 0; k < rounds; k++) {          /* parts of a text: a word may go on past the end, and what is there counts for \\b */
-            static const char *const some[] = {"abs", "ab\xC5\xBF", "ab\xC5\xBF" "abs", "a\xC5\xBF\xE2\x84\xAA", "foobar", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", " ab ", "ab"};
+            static const char *const some[] = {"abs", "ab\xC5\xBF", ("ab\xC5\xBF" "abs"), "a\xC5\xBF\xE2\x84\xAA", "foobar", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", " ab ", "ab"};
             char hay[700];
             memset(hay, " -.b"[k & 3], sizeof hay);
             const size_t at = (size_t)k % 330;

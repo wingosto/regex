@@ -10,7 +10,7 @@ $builds = [ordered]@{
     onlydfa = 'RX_WITH_ENGINES=0,RX_WITH_FULL_DFA=1'; onlylazy = 'RX_WITH_ENGINES=0,RX_WITH_LAZY_DFA=1'
 }
 foreach ($s in 'UNICODE_AGE', 'UNICODE_BOOL', 'UNICODE_CASE', 'UNICODE_GENCAT', 'UNICODE_PERL', 'UNICODE_SCRIPT', 'UNICODE_SEGMENT',
-               'UNICODE_WORD_BOUNDARY', 'LAZY_DFA', 'FULL_DFA', 'ONEPASS', 'BACKTRACK', 'PREFILTER', 'BATCH', 'AVX2', 'THREADS') { $builds['no_' + $s.ToLower()] = "RX_WITH_$s=0" }
+               'UNICODE_WORD_BOUNDARY', 'LAZY_DFA', 'FULL_DFA', 'ONEPASS', 'BACKTRACK', 'PREFILTER', 'BATCH', 'AVX2', 'SIMD', 'THREADS') { $builds['no_' + $s.ToLower()] = "RX_WITH_$s=0" }
 $names = @($builds.Keys | Where-Object { -not $Only.Count -or $_ -in $Only })
 New-Item -ItemType Directory -Force build | Out-Null
 

@@ -58,7 +58,7 @@ function Invoke-Gcc([object[]]$lists) {
 }
 
 $objs = @() + $guardobj
-[string[]]$tests = 'suite', 'features'
+[string[]]$tests = 'vec', 'suite', 'features'
 if (-not ($Define -match '=0$')) { $tests += 'unit', 'automata', 'fuzz', 'bench', 'cores' }      # these need everything
 if ($Define -contains 'RX_WITH_STD=0') {
     & gcc @flags -O2 -c tests\port.c -o "$out\port.o"

@@ -4,18 +4,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "os.h"
 #include "rx.h"
 
-static double now(void)
-{
-    LARGE_INTEGER t, f;
-    QueryPerformanceCounter(&t);
-    QueryPerformanceFrequency(&f);
-    return (double)t.QuadPart * 1e3 / (double)f.QuadPart;
-}
 static __attribute__((noinline)) size_t look_at(const rx_match *m, size_t n) { size_t x = 0; for (size_t i = 0; i < n; i++) x ^= m[i].start; return x; }
-static void only_look(void *user, size_t first, const rx_match *m, size_t n) { (void)first; InterlockedXor64((LONG64 *)user, (LONG64)look_at(m, n)); }
+static void only_look(void *user, size_t first, const rx_match *m, size_t n) { (void)first; __atomic_fetch_xor((size_t *)user, look_at(m, n), __ATOMIC_RELAXED); }
 static void keep(void *user, size_t first, const rx_match *m, size_t n) { memcpy((rx_match *)user + first, m, n * sizeof *m); }
 
 int main(int argc, char **argv)
@@ -40,9 +33,7 @@ int main(int argc, char **argv)
         snprintf(name, sizeof name, "%s.%s", argv[1], ext[i]);
         FILE *f = fopen(name, "rb");
         if (!f) { printf("no %s\n", name); return 2; }
-        _fseeki64(f, 0, SEEK_END);
-        len[i] = (size_t)_ftelli64(f);
-        rewind(f);
+        len[i] = (size_t)file_size(f);
         if (!(text[i] = malloc(len[i] + 1)) || fread(text[i], 1, len[i], f) != len[i]) return 2;
         fclose(f);
         if (kb && kb << 10 < len[i]) len[i] = kb << 10;
@@ -78,11 +69,11 @@ int main(int argc, char **argv)
             bool ok = true;
             best = 1e9;
             for (const double begin = now(); now() - begin < ms;) {
-                LONG64 y = 0;
+                size_t y = 0;
                 double t = now();
                 const size_t k = rx_team_find(team, h, n, only_look, &y);
                 if ((t = now() - t) < best) best = t;
-                ok = ok && k == count && (size_t)y == x;
+                ok = ok && k == count && y == x;
             }
             printf("%8.0f%s", (double)n / 1e3 / best, ok ? "" : " WRONG");
             if (threads[j] == 8 && count < len[0] / 3) {

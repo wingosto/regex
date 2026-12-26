@@ -5,8 +5,12 @@
  * that is past the start, it searches from there until it is where its guess was at some point; from there on both are the same. So
  * a wrong guess costs time and nothing else. The same goes for what a guess cannot tell, such as whether a quote is ever closed:
  * it stops there, and the rest is done when it is its turn. */
-#if !defined _WIN32 && !defined _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
+#if defined __linux__ && !defined _GNU_SOURCE
+#define _GNU_SOURCE                     /* sched_getaffinity */
+#elif defined __APPLE__ && !defined _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE                /* _SC_NPROCESSORS_ONLN: with _POSIX_C_SOURCE alone it is not there */
+#elif !defined _WIN32 && !defined __linux__ && !defined __APPLE__ && !defined _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
 #endif
 #include "rx_int.h"
 
@@ -39,6 +43,9 @@ static size_t processors(void)
 #elif RX_WITH_THREADS
 #include <pthread.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 typedef pthread_mutex_t mutex;
 typedef pthread_cond_t cond;
 typedef pthread_t thread;
@@ -55,6 +62,10 @@ static bool start(thread *t, struct worker *w) { return !pthread_create(t, NULL,
 static void join(thread t) { pthread_join(t, NULL); }
 static size_t processors(void)
 {
+#ifdef __linux__
+    cpu_set_t mine;                     /* those that this process may use; fails if there are more than 1024 */
+    if (!sched_getaffinity(0, sizeof mine, &mine)) return (size_t)CPU_COUNT(&mine);
+#endif
 #ifdef _SC_NPROCESSORS_ONLN
     const long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (size_t)n : 1;
@@ -221,7 +232,7 @@ static void wait_turn(rx_team *t, size_t k)
 {
     for (int i = 0; i < SPIN; i++) {
         if (__atomic_load_n(&t->done, __ATOMIC_ACQUIRE) == k) return;
-        __builtin_ia32_pause();
+        RX_PAUSE();
     }
     lock(&t->m);
     __atomic_add_fetch(&t->sleepers, 1, __ATOMIC_SEQ_CST);
@@ -278,7 +289,7 @@ static void live(worker *w)
 {
     rx_team *const t = w->t;
     for (unsigned seen = 0;;) {
-        for (int i = 0; i < SPIN && __atomic_load_n(&t->job, __ATOMIC_RELAXED) == seen; i++) __builtin_ia32_pause();
+        for (int i = 0; i < SPIN && __atomic_load_n(&t->job, __ATOMIC_RELAXED) == seen; i++) RX_PAUSE();
         lock(&t->m);
         while (t->job == seen) wait_for(&t->go, &t->m);
         seen = t->job;

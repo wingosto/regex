@@ -24,9 +24,17 @@ typedef jmp_buf rx_jmp;
 #else
 
 /* The built-in one must not jump within a function, which is why rx_fail and rx_rethrow are never inlined. */
+#if defined __clang__ && defined __aarch64__    /* clang has none for ARM; these are in util.c */
+typedef uint64_t rx_jmp[22];
+int rx_port_setjmp(uint64_t *buf) __attribute__((returns_twice));
+_Noreturn void rx_port_longjmp(uint64_t *buf);
+#define rx_setjmp(buf) rx_port_setjmp(buf)
+#define rx_longjmp(buf) rx_port_longjmp(buf)
+#else
 typedef void *rx_jmp[5];
 #define rx_setjmp(buf) __builtin_setjmp(buf)
 #define rx_longjmp(buf) __builtin_longjmp((buf), 1)
+#endif
 
 void *memcpy(void *restrict to, const void *restrict from, size_t n);
 void *memmove(void *to, const void *from, size_t n);

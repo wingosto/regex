@@ -6,7 +6,7 @@ $dir = Join-Path $root "build\$Kind"
 $logs = Join-Path $dir 'logs'
 New-Item -ItemType Directory -Force $logs | Out-Null
 
-$jobs = @(@('suite', "$dir\suite.exe", ''), @('features', "$dir\features.exe", ''), @('unit', "$dir\unit.exe", ''))
+$jobs = @(@('vec', "$dir\vec.exe", ''), @('suite', "$dir\suite.exe", ''), @('features', "$dir\features.exe", ''), @('unit', "$dir\unit.exe", ''))
 foreach ($i in 0..3) { $jobs += , @("automata$i", "$dir\automata.exe", "#$i") }
 foreach ($i in 0..5) { $jobs += , @("fuzz$i", "$dir\fuzz.exe", "$Fuzz $($Seed * 10 + $i)") }
 $py = Get-Command python -ErrorAction SilentlyContinue

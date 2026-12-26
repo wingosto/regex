@@ -4,16 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "os.h"
 #include "rx.h"
-
-static double now(void)
-{
-    LARGE_INTEGER t, f;
-    QueryPerformanceCounter(&t);
-    QueryPerformanceFrequency(&f);
-    return (double)t.QuadPart * 1e3 / (double)f.QuadPart;
-}
 
 static uint32_t seed = 12345;
 static uint32_t rnd(uint32_t n) { seed = seed * 1664525 + 1013904223; return (seed >> 8) % n; }
@@ -37,7 +29,7 @@ static char *make(size_t size, bool unicode)
 
 static char *make_json(size_t size)
 {
-    static const char *const words[] = {"Deliver", "the", "blue", "package", "to", "door", "7,", "call", "first.", "caf\xC3\xA9", "Gr\xC3\xBC\xC3\x9F" "e", "ask", "for", "Ms", "Jones", "(red", "coat)"};
+    static const char *const words[] = {"Deliver", "the", "blue", "package", "to", "door", "7,", "call", "first.", "caf\xC3\xA9", ("Gr\xC3\xBC\xC3\x9F" "e"), "ask", "for", "Ms", "Jones", "(red", "coat)"};
     char *b = malloc(size + 4096);
     size_t n = 0;
     if (!b) exit(1);
@@ -53,17 +45,15 @@ static char *make_real(size_t size)     /* only there when run from the project'
     char *b = calloc(size + 1, 1);
     size_t n = 0;
     if (!b) exit(1);
-    for (bool any = true; any && n < size;) {
-        WIN32_FIND_DATAA e;
-        HANDLE h = FindFirstFileA("tests\\testdata\\*.toml", &e);
-        if ((any = h != INVALID_HANDLE_VALUE)) {
-            do {
-                char name[MAX_PATH + 32];
-                snprintf(name, sizeof name, "tests\\testdata\\%s", e.cFileName);
-                FILE *f = fopen(name, "rb");
-                if (f) { n += fread(b + n, 1, size - n, f); fclose(f); }
-            } while (FindNextFileA(h, &e));
-            FindClose(h);
+    static const char *const names[] = {"anchored", "bytes", "crazy", "crlf", "earliest", "empty", "expensive", "flags", "iter", "leftmost-all", "line-terminator", "misc",
+        "multiline", "no-unicode", "overlapping", "regex-lite", "regression", "set", "substring", "unicode", "utf8", "word-boundary-special", "word-boundary"};
+    for (size_t was = 1; n < size && n != was;) {
+        was = n;
+        for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+            char name[100];
+            snprintf(name, sizeof name, "tests/testdata/%s.toml", names[i]);
+            FILE *f = fopen(name, "rb");
+            if (f) { n += fread(b + n, 1, size - n, f); fclose(f); }
         }
     }
     return b;

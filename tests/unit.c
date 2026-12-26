@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "os.h"
 #include "rx_automata.h"
 
 static int run, bad;
@@ -376,10 +376,11 @@ static void pattern_text(void)
 }
 
 static rx_lazy shared = RX_LAZY("\\p{Greek}+\\d");
-static HANDLE go;
-static DWORD WINAPI lazy_thread(void *out)
+static int go;                          /* threads wait for it, to begin at the same time */
+static void wait_go(void) { while (!__atomic_load_n(&go, __ATOMIC_ACQUIRE)) {} }
+static OS_THREAD(lazy_thread, out)
 {
-    WaitForSingleObject(go, INFINITE);
+    wait_go();
     *(const rx_regex **)out = rx_lazy_get(&shared);
     return 0;
 }
@@ -397,15 +398,14 @@ static void lazy(void)
     enum { T = 8 };
     for (int round = 0; round < 50; round++) {
         const rx_regex *got[T];
-        HANDLE h[T];
-        go = CreateEventW(NULL, TRUE, FALSE, NULL);
-        for (int i = 0; i < T; i++) h[i] = CreateThread(NULL, 0, lazy_thread, &got[i], 0, NULL);
-        SetEvent(go);
-        WaitForMultipleObjects(T, h, TRUE, INFINITE);
+        os_thread h[T];
+        go = 0;
+        for (int i = 0; i < T; i++) h[i] = os_start(lazy_thread, &got[i]);
+        __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+        for (int i = 0; i < T; i++) os_join(h[i]);
         bool same = got[0] != NULL;
-        for (int i = 0; i < T; i++) { same = same && got[i] == got[0]; CloseHandle(h[i]); }
+        for (int i = 0; i < T; i++) same = same && got[i] == got[0];
         CHECK(same);
-        CloseHandle(go);
         rx_free(shared.re);
         shared.re = NULL;
     }
@@ -435,15 +435,12 @@ static void strategies(void)
     /* neither may go quadratic: these are all candidates and no matches */
     enum { N = 1 << 20 };
     char *h = malloc(N);
-    LARGE_INTEGER t0, t1, f;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&t0);
+    const double begin = now();
     memset(h, '@', N);
     CHECK(!matches("[^x]+@[0-9]", RX_BYTES, h, N) && !matches("[a-z]+@", 0, h, N));
     for (int i = 0; i < N; i++) h[i] = i % 2 ? '@' : 'a';
     CHECK(!matches("[a-z]+@[@a]*Z", 0, h, N) && !matches("[a-z][@a]*Q", 0, h, N) && !matches("(?-u:[a-z][^b]*Q$)", RX_BYTES, h, N));
-    QueryPerformanceCounter(&t1);
-    CHECK((double)(t1.QuadPart - t0.QuadPart) / (double)f.QuadPart < 5);
+    CHECK(now() - begin < 5000);
     free(h);
 
     /* a dictionary: 5000 words and nothing else */
@@ -527,10 +524,10 @@ static void order_and_messages(void)
 }
 
 typedef struct { rx_pool *pool; const rx_regex *re; int wrong; } pool_job;
-static DWORD WINAPI pool_thread(void *arg)
+static OS_THREAD(pool_thread, arg)
 {
     pool_job *j = arg;
-    WaitForSingleObject(go, INFINITE);
+    wait_go();
     for (int i = 0; i < 20000; i++) {
         rx_cache *c = rx_pool_get(j->pool);
         rx_input in = rx_input_of("..abc7", 6);
@@ -560,14 +557,12 @@ static void utilities(void)
     CHECK(!rx_compile("[a-z]+\\d|\\b\\p{Greek}+", 22, NULL, &re, NULL));
     enum { T = 8 };
     pool_job j[T];
-    HANDLE h[T];
+    os_thread h[T];
     rx_pool *p = rx_cache_pool(re, 3);
-    go = CreateEvent(NULL, TRUE, FALSE, NULL);
-    for (int i = 0; i < T; i++) { j[i] = (pool_job){p, re, 0}; h[i] = CreateThread(NULL, 0, pool_thread, &j[i], 0, NULL); }
-    SetEvent(go);
-    WaitForMultipleObjects(T, h, TRUE, INFINITE);
-    for (int i = 0; i < T; i++) { CHECK(!j[i].wrong); CloseHandle(h[i]); }
-    CloseHandle(go);
+    go = 0;
+    for (int i = 0; i < T; i++) { j[i] = (pool_job){p, re, 0}; h[i] = os_start(pool_thread, &j[i]); }
+    __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < T; i++) { os_join(h[i]); CHECK(!j[i].wrong); }
     rx_cache *c = rx_pool_get(p);
     CHECK(rx_cache_memory(re, c) > 1000);
     rx_pool_put(p, c);

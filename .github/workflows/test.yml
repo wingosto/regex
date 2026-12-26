@@ -1,0 +1,51 @@
+# Builds and tests everything on Windows, Linux and macOS, on x86-64 and ARM.
+name: test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86-64 GCC, os: ubuntu-24.04, cc: gcc }
+          - { name: Linux x86-64 clang, os: ubuntu-24.04, cc: clang }
+          - { name: Linux ARM GCC, os: ubuntu-24.04-arm, cc: gcc }
+          - { name: Linux ARM clang, os: ubuntu-24.04-arm, cc: clang }
+          - { name: macOS ARM, os: macos-15, cc: clang }
+          - { name: macOS x86-64, os: macos-15-intel, cc: clang }
+          - { name: Windows x86-64 GCC, os: windows-2025, cc: gcc, options: -G Ninja }
+          # without vectors, as on other processors
+          - { name: plain C, os: ubuntu-24.04, cc: gcc, options: -DRX_DEFINE=RX_WITH_SIMD=0 }
+          - { name: no C library GCC, os: ubuntu-24.04-arm, cc: gcc, options: -DRX_DEFINE=RX_WITH_STD=0 }
+          - { name: no C library clang, os: macos-15, cc: clang, options: -DRX_DEFINE=RX_WITH_STD=0 }
+          # what looks for mistakes; slower, so with fewer random patterns
+          - { name: address and undefined Linux x86-64, os: ubuntu-24.04, cc: clang, options: "-DRX_SANITIZE=address,undefined -DRX_FUZZ=1000" }
+          - { name: address and undefined macOS ARM, os: macos-15, cc: clang, options: "-DRX_SANITIZE=address,undefined -DRX_FUZZ=1000" }
+          - { name: threads Linux ARM, os: ubuntu-24.04-arm, cc: clang, options: "-DRX_SANITIZE=thread -DRX_FUZZ=300", only: "features|unit" }
+          - { name: guard Linux x86-64, os: ubuntu-24.04, cc: gcc, options: -DRX_GUARD=ON -DRX_FUZZ=60 }
+          - { name: guard macOS ARM, os: macos-15, cc: clang, options: -DRX_GUARD=ON -DRX_FUZZ=60 }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        if: runner.os == 'Windows'
+        run: choco install ninja -y --no-progress
+      - name: Build
+        run: |
+          cmake -S . -B build/cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=${{ matrix.cc }} -DRX_WERROR=ON ${{ matrix.options }}
+          cmake --build build/cmake --parallel 4
+      - name: Test
+        run: ctest --test-dir build/cmake --parallel 4 --output-on-failure --timeout 1800 -R "${{ matrix.only || '.' }}"
+      - name: Try the program
+        shell: bash
+        run: |
+          printf 'born 2010-03-14, gr\xc3\xbc\xc3\x9f' > sample.txt
+          test "$(build/cmake/rx -n '\d{4}-(\d{2})' sample.txt)" = 1
+          build/cmake/rx 'ü\w' < sample.txt

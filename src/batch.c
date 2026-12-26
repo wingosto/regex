@@ -8,10 +8,6 @@
 #include "rx_int.h"
 
 #if RX_BATCH
-#if !RX_WITH_STD
-#define _MM_MALLOC_H_INCLUDED           /* see prefilter.c */
-#endif
-#include <immintrin.h>
 
 #define ALWAYS inline __attribute__((always_inline))
 
@@ -1141,7 +1137,7 @@ static inline size_t count_chars(const uint8_t *hay, size_t at, size_t end, size
 {
     size_t n = 0;
     for (; at < end && stop - at >= 16; at += 16) {
-        const uint32_t firsts = (uint32_t)_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128((const __m128i *)(const void *)(hay + at)), _mm_set1_epi8(-65)));
+        const uint32_t firsts = V16_FIRSTS(V16_LOAD(hay + at));
         n += (size_t)__builtin_popcount(end - at < 16 ? firsts & ((1u << (end - at)) - 1) : firsts);
     }
     for (; at < end; at++) n += (hay[at] & 0xC0) != 0x80;
@@ -1254,34 +1250,31 @@ static ALWAYS size_t limited(const rx_batch_step *restrict v, const uint8_t *res
 }
 static ALWAYS bool is_word(const rx_batch_words *restrict p, uint32_t w, const uint8_t *restrict text)
 {
-#define PART(i) (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(_mm_or_si128(_mm_loadu_si128((const __m128i *)(const void *)(text + (i))), \
-    _mm_loadu_si128((const __m128i *)(const void *)(p->v[w].low + (i)))), _mm_loadu_si128((const __m128i *)(const void *)(p->v[w].mask + (i)))), \
-    _mm_loadu_si128((const __m128i *)(const void *)(p->v[w].text + (i))))) == 0xFFFF)
+#define PART(i) (V16_BITS(V16_EQ(V16_AND(V16_OR(V16_LOAD(text + (i)), V16_LOAD(p->v[w].low + (i))), V16_LOAD(p->v[w].mask + (i))), V16_LOAD(p->v[w].text + (i)))) == 0xFFFF)
     return PART(0) && (p->len[w] <= 16 || PART(16));
 #undef PART
 }
 
 #define NAME(x)     x##_16
 #define W           16
-#define V           __m128i
-#define LOAD(p)     _mm_loadu_si128((const __m128i *)(const void *)(p))
-#define STORE(p, x) _mm_storeu_si128((__m128i *)(void *)(p), (x))
-#define SET1(b)     _mm_set1_epi8((char)(b))
-#define EQ(a, b)    _mm_cmpeq_epi8((a), (b))
-#define OR(a, b)    _mm_or_si128((a), (b))
-#define AND(a, b)   _mm_and_si128((a), (b))
-#define XOR(a, b)   _mm_xor_si128((a), (b))
-#define SUBS(a, b)  _mm_subs_epu8((a), (b))
-#define BITS(x)     (uint32_t)_mm_movemask_epi8(x)
+#define V           rx_v16
+#define LOAD(p)     V16_LOAD(p)
+#define STORE(p, x) V16_STORE(p, x)
+#define SET1(b)     V16_SET1(b)
+#define EQ(a, b)    V16_EQ(a, b)
+#define OR(a, b)    V16_OR(a, b)
+#define AND(a, b)   V16_AND(a, b)
+#define XOR(a, b)   V16_XOR(a, b)
+#define SUBS(a, b)  V16_SUBS(a, b)
+#define BITS(x)     V16_BITS(x)
 #define HALVES(p)   LOAD(p)
-#define SHUFFLE(t, i) _mm_shuffle_epi8((t), (i))
-#define HIGH(x)     _mm_srli_epi16((x), 4)
-#define BEFORE(prev, x, k) _mm_alignr_epi8((x), (prev), 16 - (k))
+#define SHUFFLE(t, i) V16_SHUFFLE(t, i)
+#define HIGH(x)     V16_HIGH(x)
+#define BEFORE(prev, x, k) V16_BEFORE(prev, x, k)
 #include "batch_simd.h"
 
 #if RX_WITH_AVX2
-#pragma GCC push_options
-#pragma GCC target("avx2,bmi,bmi2,lzcnt")
+RX_AVX2_BEGIN
 #define NAME(x)     x##_32
 #define W           32
 #define V           __m256i
@@ -1299,7 +1292,7 @@ static ALWAYS bool is_word(const rx_batch_words *restrict p, uint32_t w, const u
 #define HIGH(x)     _mm256_srli_epi16((x), 4)
 #define BEFORE(prev, x, k) _mm256_alignr_epi8((x), _mm256_permute2x128_si256((prev), (x), 0x21), 16 - (k))
 #include "batch_simd.h"
-#pragma GCC pop_options
+RX_AVX2_END
 #endif
 
 /* From runs with enough bytes to matches with the right number of characters. in: k runs; out: may be the same if there is no maximum. */

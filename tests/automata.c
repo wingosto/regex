@@ -4,6 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include "rx_automata.h"
+#include "rx_vec.h"
+
+#ifdef V16_SHUFFLE
+enum { TEDDY = 1 };
+#else
+enum { TEDDY = 0 };                     /* needs that */
+#endif
 
 enum { T_COMPILES = 1, T_ANCHORED = 2, T_ICASE = 4, T_UNICODE = 8, T_UTF8 = 16, T_ALL = 32, T_EARLIEST = 64, T_OVERLAPPING = 128 };
 typedef struct { const char *s; size_t n; } suite_pat;
@@ -230,7 +237,7 @@ static void suite(const char *only, int part)       /* part: -1 for all, else 0 
         rx_status s1 = rx_table_new(f, &to, &df), s2 = rx_table_new(r, &tr, &dr);
         if (s1 || s2) { if (s1 != RX_E_TOO_BIG && s2 != RX_E_TOO_BIG) { run++; suite_fail(t, "table", "does not build"); } unfit++; }
         else {
-            rx_table *mf, *mr, *sf, *sr, *lf, *lr;
+            rx_table *mf = NULL, *mr = NULL, *sf = NULL, *sr = NULL, *lf = NULL, *lr = NULL;
             RUN("dense", .fwd = df, .rev = dr);
             to.flags |= RX_T_MINIMIZE;
             tr.flags |= RX_T_MINIMIZE;
@@ -240,7 +247,7 @@ static void suite(const char *only, int part)       /* part: -1 for all, else 0 
             CHECK(!rx_table_to_sparse(df, &sf) && !rx_table_to_sparse(mr, &sr) && rx_table_is_sparse(sf));
             RUN("sparse", .fwd = sf, .rev = sr);
             /* the other kinds of start and no acceleration; and through both byte orders */
-            rx_table *nf, *nr;
+            rx_table *nf = NULL, *nr = NULL;
             to.flags |= RX_T_START;
             tr.flags |= RX_T_NO_ACCEL;
             CHECK(!rx_table_new(f, &to, &nf) && !rx_table_new(r, &tr, &nr));
@@ -821,7 +828,7 @@ static void prefilter_tests(void)
         free(exact);
         rx_prefilter_free(p);
     }
-    for (int k = 0; k < 5; k++) CHECK(met[k] > 20);
+    for (int k = 0; k < 5; k++) CHECK(met[k] > 20 || (k == 3 && !TEDDY));
     /* a long literal in text that almost matches everywhere: quadratic if done naively */
     enum { N = 400000, L = 60000 };
     char *a = malloc(N), *l = malloc(L);
@@ -839,7 +846,7 @@ static void prefilter_tests(void)
     rx_syntax *y;
     CHECK(!rx_syntax_parse("(foo|bar)\\d+", 12, NULL, &y, NULL));
     p = rx_prefilter_from_hir((const rx_hir *[]){rx_syntax_hir(y)}, 1, false);
-    CHECK(p && !strcmp(rx_prefilter_describe(p).name, "teddy") && rx_prefilter_describe(p).fast && rx_prefilter_describe(p).max_len == 3 && rx_prefilter_describe(p).memory > 0);
+    CHECK(p && !strcmp(rx_prefilter_describe(p).name, TEDDY ? "teddy" : "aho-corasick") && rx_prefilter_describe(p).fast == TEDDY && rx_prefilter_describe(p).max_len == 3 && rx_prefilter_describe(p).memory > 0);
     rx_prefilter_free(p); rx_syntax_free(y);
     CHECK(!rx_syntax_parse("\\w+", 3, NULL, &y, NULL) && !rx_prefilter_from_hir((const rx_hir *[]){rx_syntax_hir(y)}, 1, false));
     rx_syntax_free(y);
@@ -961,7 +968,7 @@ static void table_feature_tests(void)
 
     /* why a search gave up, by table and lazily, each way */
     bool quit[256] = {['!'] = true};
-    rx_nfa *r;
+    rx_nfa *r = NULL;
     CHECK(!rx_nfa_new(&(rx_str){"[a-z!]+", 7}, 1, NULL, false, &f, NULL) && !rx_nfa_new(&(rx_str){"[a-z!]+", 7}, 1, NULL, true, &r, NULL));
     CHECK(!rx_table_new(f, &(rx_table_options){.quit = quit}, &t) && !rx_table_new(r, &(rx_table_options){.quit = quit}, &b));
     rx_hybrid *hf = rx_hybrid_new(f, &(rx_hybrid_options){.quit = quit}), *hr = rx_hybrid_new(r, &(rx_hybrid_options){.quit = quit});
@@ -1056,7 +1063,7 @@ static void engine_option_tests(void)
 
     /* which patterns match, by every engine that can say */
     rx_str set[] = {{"foo", 3}, {"\\d+", 3}, {"o$", 2}, {"x*", 2}};
-    rx_table *t;
+    rx_table *t = NULL;
     uint8_t hit[3][4];
     size_t n[3];
     CHECK(!rx_nfa_new(set, 4, NULL, false, &f, NULL) && !rx_table_new(f, &(rx_table_options){.flags = RX_T_ALL}, &t) && !rx_vm_new(f, RX_VM_PIKE, &(rx_vm_options){.all = true}, &vm[0]));

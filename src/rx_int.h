@@ -4,13 +4,21 @@
 
 #include "rx.h"
 #include "rx_port.h"
+#include "rx_vec.h"
 #include "rx_syntax.h"
 #include "rx_automata.h"
 #include "unicode.h"
 
+_Static_assert(sizeof(size_t) == 8, "rx needs a 64-bit system");
+
 #define RX_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define RX_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define RX_COLD        __attribute__((cold, noinline))
+#ifdef __clang__
+#define RX_NOIPA       __attribute__((noinline))
+#else
+#define RX_NOIPA       __attribute__((noinline, noipa))
+#endif
 
 /* ---- compile context: a bump arena plus an error exit -------------------------------------- */
 
@@ -244,7 +252,7 @@ size_t rx_cache_groups(const rx_cache *c);      /* of patterns, with a DFA each;
 
 /* ---- many matches at once ------------------------------------------------------------------- */
 
-#if RX_WITH_BATCH && defined __SSSE3__
+#if RX_WITH_BATCH && defined V16_SHUFFLE
 #define RX_BATCH 1
 #else
 #define RX_BATCH 0
@@ -422,16 +430,17 @@ static inline void rx_lucky(rx_luck *l) { if (l->luck < 8) l->luck++; }
 /* runs: for states that ASCII bytes lead back to without setting a slot, those bytes: see rx_run_exits. any_run[state]: whether there are some. */
 typedef struct { uint32_t n, shift, start; const uint64_t *tab, *mat; const uint32_t *pat_start, *looks; const uint8_t (*runs)[16], *any_run; } rx_onepass;
 /* Which of the 16 bytes at p are not in a set of ASCII bytes, as bits. Bit h of set[l] is for byte 16 * h + l. */
-typedef uint8_t rx_v16 __attribute__((vector_size(16)));
-typedef char rx_v16c __attribute__((vector_size(16)));
 static inline uint32_t rx_run_exits(const uint8_t *set, const uint8_t *p)
 {
-    static const rx_v16 bit = {1, 2, 4, 8, 16, 32, 64, 128};
-    rx_v16 x, t;
-    memcpy(&x, p, sizeof x);
-    memcpy(&t, set, sizeof t);
-    const rx_v16 l = (rx_v16)__builtin_ia32_pshufb128((rx_v16c)t, (rx_v16c)x), h = (rx_v16)__builtin_ia32_pshufb128((rx_v16c)bit, (rx_v16c)((x >> 4) & 15));
-    return (uint32_t)__builtin_ia32_pmovmskb128((rx_v16c)((l & h) == 0));
+#ifdef V16_SHUFFLE
+    static const uint8_t bit[16] = {1, 2, 4, 8, 16, 32, 64, 128};
+    const rx_v16 x = V16_LOAD(p), l = V16_SHUFFLE(V16_LOAD(set), x), h = V16_SHUFFLE(V16_LOAD(bit), V16_AND(V16_HIGH(x), V16_SET1(15)));
+    return V16_BITS(V16_EQ(V16_AND(l, h), V16_SET1(0)));
+#else
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < 16; i++) out |= (uint32_t)(p[i] >= 0x80 || !(set[p[i] & 15] >> (p[i] >> 4) & 1)) << i;
+    return out;
+#endif
 }
 #if RX_WITH_ONEPASS
 /* only_patterns: build just pat_start, leaving start 0. all: do not stop at a match. limit: bytes. */

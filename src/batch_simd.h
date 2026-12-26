@@ -12,9 +12,13 @@ static ALWAYS NAME(block) NAME(load)(const uint8_t *p)
 }
 static ALWAYS uint64_t NAME(bits)(NAME(block) x)
 {
+#if W == 16 && defined V16_BITS4
+    return V16_BITS4(x.v[0], x.v[1], x.v[2], x.v[3]);
+#else
     uint64_t r = 0;
     for (size_t i = 0; i < 64 / W; i++) r |= (uint64_t)BITS(x.v[i]) << (i * W);
     return r;
+#endif
 }
 static ALWAYS uint64_t NAME(is)(NAME(block) x, uint8_t b)
 {

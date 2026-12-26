@@ -201,12 +201,12 @@ static inline bool looks_ok(const rx_onepass *o, const rx_nfa *nfa, uint64_t t, 
  * n is even, being the slots of whole groups. */
 static inline void no_slots(size_t *restrict d, size_t n)
 {
-    static const rx_v16 none = {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
-    for (size_t i = 0; i < n; i += 2) { memcpy(d + i, &none, sizeof none); __asm__("" : : : "memory"); }
+    const rx_v16 none = V16_SET1(0xFF);
+    for (size_t i = 0; i < n; i += 2) { V16_STORE(d + i, none); __asm__("" : : : "memory"); }
 }
 static inline void copy_slots(size_t *restrict d, const size_t *restrict s, size_t n)
 {
-    for (size_t i = 0; i < n; i += 2) { rx_v16 x; memcpy(&x, s + i, sizeof x); memcpy(d + i, &x, sizeof x); __asm__("" : : : "memory"); }
+    for (size_t i = 0; i < n; i += 2) { const rx_v16 x = V16_LOAD(s + i); V16_STORE(d + i, x); __asm__("" : : : "memory"); }
 }
 static inline void set_slots(size_t *restrict slots, uint64_t t, size_t at)
 {

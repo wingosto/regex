@@ -18,6 +18,24 @@ int rx_ask_avx2(void)
 }
 #endif
 
+#if !RX_WITH_STD && defined __clang__ && defined __aarch64__
+/* The registers that a function has to leave as they were, the return address and the stack. */
+__attribute__((naked)) int rx_port_setjmp(uint64_t *buf)
+{
+    __asm__("stp x19, x20, [x0]\n\t" "stp x21, x22, [x0, #16]\n\t" "stp x23, x24, [x0, #32]\n\t" "stp x25, x26, [x0, #48]\n\t"
+            "stp x27, x28, [x0, #64]\n\t" "stp x29, x30, [x0, #80]\n\t" "mov x1, sp\n\t" "str x1, [x0, #96]\n\t"
+            "stp d8, d9, [x0, #112]\n\t" "stp d10, d11, [x0, #128]\n\t" "stp d12, d13, [x0, #144]\n\t" "stp d14, d15, [x0, #160]\n\t"
+            "mov w0, #0\n\t" "ret");
+}
+__attribute__((naked)) _Noreturn void rx_port_longjmp(uint64_t *buf)
+{
+    __asm__("ldp x19, x20, [x0]\n\t" "ldp x21, x22, [x0, #16]\n\t" "ldp x23, x24, [x0, #32]\n\t" "ldp x25, x26, [x0, #48]\n\t"
+            "ldp x27, x28, [x0, #64]\n\t" "ldp x29, x30, [x0, #80]\n\t" "ldr x1, [x0, #96]\n\t" "mov sp, x1\n\t"
+            "ldp d8, d9, [x0, #112]\n\t" "ldp d10, d11, [x0, #128]\n\t" "ldp d12, d13, [x0, #144]\n\t" "ldp d14, d15, [x0, #160]\n\t"
+            "mov w0, #1\n\t" "ret");
+}
+#endif
+
 /* ---- pool ----------------------------------------------------------------------------------- */
 
 /* Items are few and held for long compared to the few instructions the lock is held for, so spinning is
@@ -31,7 +49,7 @@ struct rx_pool {
     void  *items[];
 };
 
-static void lock(rx_pool *p) { while (__atomic_test_and_set(&p->locked, __ATOMIC_ACQUIRE)) __builtin_ia32_pause(); }
+static void lock(rx_pool *p) { while (__atomic_test_and_set(&p->locked, __ATOMIC_ACQUIRE)) RX_PAUSE(); }
 static void unlock(rx_pool *p) { __atomic_clear(&p->locked, __ATOMIC_RELEASE); }
 
 rx_pool *rx_pool_new(void *(*make)(void *user), void (*drop)(void *item), void *user, size_t keep)

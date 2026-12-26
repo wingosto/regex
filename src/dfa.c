@@ -662,14 +662,10 @@ static RX_COLD void untag(rx_dfa *d, uint32_t id, uint32_t prev, uint8_t b)
     if (*t == id) *t &= ~TAG_SKIP;
 }
 /* Which of 16 bytes lead out of the state, as bits. Most exits are this near, and a call would cost more than the looking. */
-typedef uint8_t v16 __attribute__((vector_size(16)));
-typedef char v16c __attribute__((vector_size(16)));
 static inline uint32_t exits16(const dstate *s, const uint8_t *p)
 {
-    v16 x;
-    memcpy(&x, p, sizeof x);
-    const v16 hit = (v16)(x == s->exit[0]) | (v16)(x == s->exit[1]) | (v16)(x == s->exit[2]) | (s->high ? x : (v16){0});
-    return (uint32_t)__builtin_ia32_pmovmskb128((v16c)hit);
+    const rx_v16 x = V16_LOAD(p), hit = V16_OR(V16_OR(V16_EQ(x, V16_SET1(s->exit[0])), V16_EQ(x, V16_SET1(s->exit[1]))), V16_EQ(x, V16_SET1(s->exit[2])));
+    return V16_BITS(V16_OR(hit, s->high ? x : V16_SET1(0)));
 }
 /* Makes a run for the state that wants one. It has to know where all bytes lead for that, so this can move the table and even clear the
  * cache: it is for the beginning of a search. */

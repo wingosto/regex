@@ -1,11 +1,13 @@
 /* rx: command-line front end, for trying patterns out and for scripted tests. */
-#include <windows.h>
-#include <fcntl.h>
-#include <io.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "rx.h"
+#ifdef _WIN32
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 static const char usage[] =
     "usage: rx [options] PATTERN [FILE]      (standard input without FILE)\n"
@@ -18,15 +20,6 @@ static const char usage[] =
     "  --bytes   allow matches that are not valid UTF-8\n"
     "  --no-dfa, --no-prefilter\n"
     "exit status: 0 matched, 1 no match, 2 error\n";
-
-static char *to_utf8(const wchar_t *w)
-{
-    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
-    char *s = malloc((size_t)n + 1);
-    if (!s) exit(2);
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL);
-    return s;
-}
 
 static char *read_all(FILE *f, size_t *len)
 {
@@ -79,33 +72,45 @@ static int batch(const rx_options *o)
     return 0;
 }
 
-int wmain(int argc, wchar_t **argv)
+#ifdef _WIN32
+static wchar_t *to_wide(const char *s)
+{
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    wchar_t *w = malloc((size_t)n * sizeof *w);
+    if (!w) exit(2);
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
+    return w;
+}
+static FILE *open_file(const char *path) { wchar_t *w = to_wide(path); FILE *f = _wfopen(w, L"rb"); free(w); return f; }
+#else
+static FILE *open_file(const char *path) { return fopen(path, "rb"); }
+#endif
+
+/* The arguments are UTF-8, on Windows too. */
+static int run(int argc, char **argv)
 {
     rx_options o = {0};
-    const char *pattern = NULL, *with = NULL;
-    const wchar_t *path = NULL;
+    const char *pattern = NULL, *with = NULL, *path = NULL;
     bool caps = false, count = false, batched = false, opts = true;
-    _setmode(_fileno(stdin), _O_BINARY);
-    _setmode(_fileno(stdout), _O_BINARY);
     for (int i = 1; i < argc; i++) {
-        const wchar_t *a = argv[i];
-        if (!opts || a[0] != L'-' || !a[1]) {
-            if (!pattern) pattern = to_utf8(a); else if (!path) path = a; else { fputs(usage, stderr); return 2; }
-        } else if (!wcscmp(a, L"--")) opts = false;
-        else if (!wcscmp(a, L"--bytes")) o.flags |= RX_BYTES;
-        else if (!wcscmp(a, L"--no-dfa")) o.flags |= RX_NO_DFA;
-        else if (!wcscmp(a, L"--no-prefilter")) o.flags |= RX_NO_PREFILTER;
-        else if (!wcscmp(a, L"-r") && i + 1 < argc) with = to_utf8(argv[++i]);
+        const char *a = argv[i];
+        if (!opts || a[0] != '-' || !a[1]) {
+            if (!pattern) pattern = a; else if (!path) path = a; else { fputs(usage, stderr); return 2; }
+        } else if (!strcmp(a, "--")) opts = false;
+        else if (!strcmp(a, "--bytes")) o.flags |= RX_BYTES;
+        else if (!strcmp(a, "--no-dfa")) o.flags |= RX_NO_DFA;
+        else if (!strcmp(a, "--no-prefilter")) o.flags |= RX_NO_PREFILTER;
+        else if (!strcmp(a, "-r") && i + 1 < argc) with = argv[++i];
         else for (a++; *a; a++) switch (*a) {
-            case L'c': caps = true; break;
-            case L'n': count = true; break;
-            case L'b': batched = true; break;
-            case L'i': o.flags |= RX_ICASE; break;
-            case L'm': o.flags |= RX_MULTILINE; break;
-            case L's': o.flags |= RX_DOTALL; break;
-            case L'x': o.flags |= RX_EXTENDED; break;
-            case L'U': o.flags |= RX_SWAP_GREED; break;
-            case L'R': o.flags |= RX_CRLF; break;
+            case 'c': caps = true; break;
+            case 'n': count = true; break;
+            case 'b': batched = true; break;
+            case 'i': o.flags |= RX_ICASE; break;
+            case 'm': o.flags |= RX_MULTILINE; break;
+            case 's': o.flags |= RX_DOTALL; break;
+            case 'x': o.flags |= RX_EXTENDED; break;
+            case 'U': o.flags |= RX_SWAP_GREED; break;
+            case 'R': o.flags |= RX_CRLF; break;
             default: fputs(usage, stderr); return 2;
         }
     }
@@ -118,8 +123,8 @@ int wmain(int argc, wchar_t **argv)
         fprintf(stderr, "rx: %s\n    %s\n    %*s^\n", rx_strerror(e.code), pattern, (int)e.start, "");
         return 2;
     }
-    FILE *f = path ? _wfopen(path, L"rb") : stdin;
-    if (!f) { fprintf(stderr, "rx: cannot open %ls\n", path); return 2; }
+    FILE *f = path ? open_file(path) : stdin;
+    if (!f) { fprintf(stderr, "rx: cannot open %s\n", path); return 2; }
     size_t len;
     char *hay = read_all(f, &len);
     size_t ng = rx_group_count(re, 0), n = 0;
@@ -149,3 +154,21 @@ int wmain(int argc, wchar_t **argv)
     if (count) printf("%zu\n", n);
     return n ? 0 : 1;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t **argv)
+{
+    char **const args = malloc((size_t)argc * sizeof *args);
+    if (!args) return 2;
+    for (int i = 0; i < argc; i++) {
+        const int n = WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, NULL, 0, NULL, NULL);
+        if (!(args[i] = malloc((size_t)n + 1))) return 2;
+        WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, args[i], n, NULL, NULL);
+    }
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    return run(argc, args);
+}
+#else
+int main(int argc, char **argv) { return run(argc, argv); }
+#endif

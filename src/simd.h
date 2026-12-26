@@ -1,5 +1,5 @@
 /* The searches of prefilter.c, W bytes at a time. Included once for each W, with these defined:
- * NAME(x), W, SMALLER (the next smaller W exists), V, LOAD, SET1, EQ, OR, AND, BITS, HALVES (16 bytes in every lane),
+ * NAME(x), W, SMALLER (the next smaller W exists), V, LOAD, SET1, EQ, OR, AND, BITS, ANY (see V16_ANY), HALVES (16 bytes in every lane),
  * SHUFFLE, HIGH (the high halves of all bytes).
  * What is left at the end is done with one more vector that overlaps the last one, not byte by byte. */
 
@@ -23,7 +23,7 @@ static size_t NAME(find_bytes)(const uint8_t *restrict hay, size_t at, size_t en
     } \
     for (; end - at >= 4 * W; at += 4 * W) { \
         const V x0 = HIT(at), x1 = HIT(at + W), x2 = HIT(at + 2 * W), x3 = HIT(at + 3 * W); \
-        if (RX_LIKELY(!BITS(OR(OR(x0, x1), OR(x2, x3))))) continue; \
+        if (RX_LIKELY(!ANY(OR(OR(x0, x1), OR(x2, x3))))) continue; \
         const uint64_t lo = BITS(x0) | (uint64_t)BITS(x1) << W, hi = BITS(x2) | (uint64_t)BITS(x3) << W; \
         return at + (lo ? (size_t)__builtin_ctzll(lo) : 2 * W + (size_t)__builtin_ctzll(hi)); \
     } \
@@ -117,7 +117,7 @@ static size_t NAME(find_lit)(const rx_prefilter *restrict p, const uint8_t *rest
 #define PAIR(o) AND(EQ(LOAD(hay + at + (o) + i), vi), EQ(LOAD(hay + at + (o) + j), vj))
     for (int quiet = 0; at <= last;) {
         /* none for a while: four at a time */
-        for (; quiet >= 4 && last - at >= 4 * W; at += 4 * W) if (BITS(OR(OR(PAIR(0), PAIR(W)), OR(PAIR(2 * W), PAIR(3 * W))))) break;
+        for (; quiet >= 4 && last - at >= 4 * W; at += 4 * W) if (ANY(OR(OR(PAIR(0), PAIR(W)), OR(PAIR(2 * W), PAIR(3 * W))))) break;
         if (last - at < W - 1) at = last - (W - 1);
         uint32_t m = BITS(PAIR(0));
         quiet = m ? 0 : quiet + 1;
@@ -188,6 +188,7 @@ static size_t NAME(find_teddy)(const rx_prefilter *restrict p, const uint8_t *re
 #undef OR
 #undef AND
 #undef BITS
+#undef ANY
 #undef HALVES
 #undef SHUFFLE
 #undef HIGH
