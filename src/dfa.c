@@ -370,7 +370,7 @@ static bool know_starts(rx_dfa *d, uint32_t cls)
     }
     d->first_at[cls] = (uint32_t)d->nstarts;
     d->first_n[cls] = d->next.n;
-    memcpy(d->starts + d->nstarts, d->next.dense, d->next.n * sizeof *d->starts);
+    if (d->next.n) memcpy(d->starts + d->nstarts, d->next.dense, d->next.n * sizeof *d->starts);      /* else starts can be NULL */
     d->nstarts += d->next.n;
     return true;
 }
@@ -476,7 +476,7 @@ static __attribute__((noinline)) uint32_t step_as(rx_dfa *d, uint32_t id, uint32
         next:;
         }
     }
-    if (starts) for (const uint32_t *p = d->starts + d->first_at[cls], *e = p + d->first_n[cls]; p < e; p++) rx_sparse_add(&d->next, *p);
+    if (starts && d->first_n[cls]) for (const uint32_t *p = d->starts + d->first_at[cls], *e = p + d->first_n[cls]; p < e; p++) rx_sparse_add(&d->next, *p);
 done:;
     if (high) {
         const bool later = (kind != KIND_ANY || !asked) && minds(d);

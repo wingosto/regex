@@ -62,7 +62,7 @@ static bool start(thread *t, struct worker *w) { return !pthread_create(t, NULL,
 static void join(thread t) { pthread_join(t, NULL); }
 static size_t processors(void)
 {
-#ifdef __linux__
+#ifdef CPU_COUNT                        /* Linux, unless something included a header before _GNU_SOURCE was defined above */
     cpu_set_t mine;                     /* those that this process may use; fails if there are more than 1024 */
     if (!sched_getaffinity(0, sizeof mine, &mine)) return (size_t)CPU_COUNT(&mine);
 #endif

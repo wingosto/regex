@@ -106,7 +106,7 @@ static void minimize(rx_ctx *x, work *w)
             for (; (r = hash[b]) != NIL; b = (b + 1) & (buckets - 1)) {     /* r: a state heading a part */
                 if (first) {
                     if ((s < 2 || r < 2) || w->moff[r + 1] - w->moff[r] != nm
-                        || memcmp(w->pids + w->moff[r], w->pids + w->moff[s], nm * sizeof *w->pids)) continue;
+                        || (nm && memcmp(w->pids + w->moff[r], w->pids + w->moff[s], nm * sizeof *w->pids))) continue;
                 } else {
                     if (part[r] != part[s]) continue;
                     const uint32_t *q = w->next + (size_t)r * w->ncls;
