@@ -464,6 +464,10 @@ static bool take_apart(parts *t, const rx_hir *h)
         for (uint32_t i = 0; i < h->n; i++) if (!take_apart(t, h->u.subs[i])) return false;
         return true;
     }
+    if (h->kind == RX_H_REP && h->min == h->max && h->min && h->min <= 8 && (h->u.sub->kind == RX_H_CAT || h->u.sub->kind == RX_H_CAP)) {        /* (?:\d+\.){3} */
+        for (uint32_t i = 0; i < h->min; i++) if (!take_apart(t, h->u.sub)) return false;
+        return true;
+    }
     if (t->n + 2 > PARTS) return false;
     if (h->kind == RX_H_REP && h->u.sub->kind == RX_H_LIT && h->u.sub->n == 1 && h->min && h->min < h->max && h->min <= BATCH_WORD_LEN) {
         rx_hir *const two = rx_alloc(t->x, 2 * sizeof *two);        /* " +" is " " and " *": the first can be part of a word */
@@ -487,6 +491,10 @@ static uint8_t plan_phrase(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t
     uint8_t where[PARTS + 1] = {0};             /* the place before each part */
     uint32_t k = first;
     for (; k < t.n && list_words(t.v[k], &one) && cross(&all, &one); k++) where[k + 1] = all.len[0];
+    if (k > first && k + 1 < t.n && t.v[k]->kind == RX_H_LOOK) {        /* \b(?:error|warn)\b.* */
+        for (uint32_t g = 1; g < ngroups; g++) for (uint32_t e = 0; e < 2; e++) if (at[g][e] == k) at[g][e] = (uint8_t)(k + 1);
+        k++;
+    }
     if (k == first || k == t.n || t.n - k > 2) return BATCH_NONE;
     const rx_hir *const r = t.v[k], *const c = t.n - k == 2 ? t.v[k + 1] : NULL;
     if (r->kind != RX_H_REP || r->min > 1 || r->max != RX_INF || !r->greedy || !add(&run, r->u.sub, r->min ? PLUS : STAR, true)) return BATCH_NONE;
@@ -767,31 +775,190 @@ static uint8_t plan_chain(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t 
     return BATCH_CHAIN;
 }
 
+/* All that planning needs, and where it writes. */
+typedef struct { rx_ctx *x; uint32_t ngroups; uint8_t (*at)[2]; bool rare, fast; rx_batch *q; rx_batch_place *place; } plan;
+static void again(const plan *p)
+{
+    *p->q = (rx_batch){0};
+    memset(p->at, NOWHERE, (p->ngroups + (size_t)1) * sizeof *p->at);
+}
+static uint8_t try_row(const plan *p, const rx_hir *h)
+{
+    row t = {.ngroups = p->ngroups, .at = p->at};
+    again(p);
+    return lay_out(&t, h) ? shape_of(p->x, &t, p->q, p->place, p->rare) : BATCH_NONE;
+}
+static uint8_t try_phrase(const plan *p, const rx_hir *h) { again(p); return plan_phrase(p->x, h, p->ngroups, p->at, p->q, p->place); }
+static uint8_t try_chain(const plan *p, const rx_hir *h) { again(p); return plan_chain(p->x, h, p->ngroups, p->at, p->fast, p->q); }
+
+/* ---- \b ------------------------------------------------------------------------------------- */
+
+/* A literal or class that has only word characters, as the \b of that kind sees them. */
+static bool in_words(const rx_hir *h, uint8_t kind)
+{
+    if (h->kind == RX_H_LIT) { for (uint32_t i = 0; i < h->n; i++) if (!ascii_word(h->u.bytes[i])) return false; return h->n != 0; }
+    if (h->kind != RX_H_CLASS || !h->n) return false;
+#if RX_WITH_UNICODE_PERL
+    size_t w = 0;
+#endif
+    for (uint32_t i = 0; i < h->n; i++) {
+        const rx_range r = h->u.ranges[i];
+        for (uint32_t b = r.lo; b <= r.hi && b < 0x80; b++) if (!ascii_word((uint8_t)b)) return false;
+        if (r.hi < 0x80) continue;
+        if (kind != 2 || !h->unicode) return false;
+#if RX_WITH_UNICODE_PERL
+        const uint32_t lo = r.lo < 0x80 ? 0x80 : r.lo;
+        while (w < rx_uni_nperl_word && rx_uni_perl_word[w].hi < lo) w++;
+        if (w == rx_uni_nperl_word || rx_uni_perl_word[w].lo > lo || rx_uni_perl_word[w].hi < r.hi) return false;
+#else
+        return false;
+#endif
+    }
+    return true;
+}
+/* \w+ and the like, without a limit, with all that \b takes for a word. */
+static bool all_words(const rx_hir *h, uint8_t kind)
+{
+    if (h->kind != RX_H_REP || h->max != RX_INF || !h->greedy || h->u.sub->kind != RX_H_CLASS) return false;
+    const rx_hir *const c = h->u.sub;
+    uint8_t high;
+    uint32_t n = 0;
+    if (!in_words(c, kind) || !high_part(c, &high) || high != (kind == 2 ? HIGH_WORD : HIGH_NONE)) return false;
+    for (uint32_t i = 0; i < c->n; i++) for (uint32_t b = c->u.ranges[i].lo; b <= c->u.ranges[i].hi && b < 0x80; b++) n++;
+    return n == 63;
+}
+static const rx_hir *part_at(const rx_hir *h, bool last)
+{
+    while (h->kind == RX_H_CAP || (h->kind == RX_H_CAT && h->n) || (h->kind == RX_H_REP && h->min == h->max && h->min && (h->u.sub->kind == RX_H_CAT || h->u.sub->kind == RX_H_CAP))) h = h->kind != RX_H_CAT ? h->u.sub : h->u.subs[last ? h->n - 1 : 0];
+    return h;
+}
+static const rx_hir *subs_from(rx_ctx *x, const rx_hir *h, uint32_t from, uint32_t to)
+{
+    if (to - from == 1) return h->u.subs[from];
+    rx_hir *const r = rx_alloc(x, sizeof *r);
+    *r = *h;
+    r->u.subs = h->u.subs + from;
+    r->n = to - from;
+    return r;
+}
+/* [a-z_]\w* at the start becomes \w+, and what is to come first goes to `start`. NULL: it does not begin like that. */
+static const rx_hir *merge_start(rx_ctx *x, const rx_hir *h, uint8_t kind, uint8_t *start)
+{
+    if (h->kind != RX_H_CAP && (h->kind != RX_H_CAT || !h->n)) return NULL;
+    rx_hir *const r = rx_alloc(x, sizeof *r), *first;
+    *r = *h;
+    if (h->kind == RX_H_CAP) {
+        const rx_hir *const sub = merge_start(x, h->u.sub, kind, start);
+        if (!sub) return NULL;
+        first = rx_alloc(x, sizeof *first);
+        *first = *sub;
+        r->u.sub = first;
+        return r;
+    }
+    const rx_hir *const a = h->u.subs[0];
+    const bool two = h->n > 1 && a->kind == RX_H_CLASS && in_words(a, kind) && all_words(h->u.subs[1], kind) && !h->u.subs[1]->min;
+    first = rx_alloc(x, sizeof *first);
+    if (two) {
+        for (uint32_t i = 0; i < a->n; i++) { if (a->u.ranges[i].hi >= 0x80) return NULL; for (uint32_t b = a->u.ranges[i].lo; b <= a->u.ranges[i].hi; b++) set_add(start, b); }
+        *first = *h->u.subs[1];
+        first->min = 1;
+        if (h->n == 2) return first;
+    } else {
+        const rx_hir *const sub = merge_start(x, a, kind, start);
+        if (!sub) return NULL;
+        *first = *sub;
+    }
+    r->n = h->n - two;
+    r->u.subs = rx_alloc(x, r->n * sizeof *r->u.subs);
+    memcpy(r->u.subs, h->u.subs + two, r->n * sizeof *r->u.subs);
+    r->u.subs[0] = first;
+    return r;
+}
+static uint8_t look_kind(const rx_hir *h) { return h->kind != RX_H_LOOK ? 0 : h->look == RX_L_WORD_A ? 1 : h->look == RX_L_WORD_U ? 2 : 0; }
+
+/* Whether the last step of a chain leaves no choice where it ends: if \b does not hold there, it would not after less of it. */
+static bool ends_one_way(const rx_batch *q, const rx_hir *last, uint8_t kind)
+{
+    const rx_batch_step *const v = &q->chain->v[q->chain->n - 1];
+    for (uint32_t i = 0; i < q->chain->n; i++) if (q->chain->v[i].gap) return false;        /* another place for what comes after it could do */
+    if (v->words) return v->words->n == 1;
+    return v->min && !v->gap && (last->kind != RX_H_REP || last->greedy) && in_words(last->kind == RX_H_REP ? last->u.sub : last, kind);
+}
+/* Patterns with \b at the start, the end or both that have no shape as they are. Most often it says nothing that is not so anyway, as in
+ * \b\w+\b; else it is looked at for every match. That is right only if no other match is lost by that: see each. */
+static uint8_t plan_bounded(const plan *p, const rx_hir *h)
+{
+    if (h->kind != RX_H_CAT || h->n < 2) return BATCH_NONE;
+    uint8_t before = look_kind(h->u.subs[0]), after = look_kind(h->u.subs[h->n - 1]), kind = before ? before : after, k;
+    const uint32_t from = before != 0, to = h->n - (after != 0);
+    if (!kind || from >= to || (before && after && before != after)) return BATCH_NONE;
+    const rx_hir *const part = subs_from(p->x, h, from, to), *const first = part_at(part, false), *const last = part_at(part, true);
+    const bool one = first == last, open = all_words(last, kind);
+    const bool ends = open && (last->min || (part->kind == RX_H_CAT && part->n > 1 && part->u.subs[part->n - 1] == last && in_words(part->u.subs[part->n - 2], kind)));
+
+    /* \w+ takes all of a word, so it ends with it, and the first match begins with one. The next does too if this one does not end within a word */
+    const uint8_t left_after = ends ? 0 : after;
+    if (all_words(first, kind) && first->min && !left_after && (!before || open || (last->kind == RX_H_LIT && last->u.bytes[last->n - 1] < 0x80 && !ascii_word(last->u.bytes[last->n - 1])))) {
+        if ((k = try_row(p, part)) || (k = try_phrase(p, part)) || (k = try_chain(p, part))) {
+            p->q->skip = before; p->q->tail = after;
+            if (k != BATCH_RUN) p->q->before = before;      /* one that has to be left out can overlap one that is right */
+            return k;
+        }
+    }
+    /* \b\w{5,8}\b: whole words, the length of which is looked at */
+    if (one && before && after && first->kind == RX_H_REP && first->min && first->min != first->max && first->max != RX_INF && first->greedy && in_words(first->u.sub, kind) && part == first) {
+        rx_hir *const r = rx_alloc(p->x, sizeof *r);
+        *r = *first;
+        r->max = RX_INF;
+        if ((k = try_row(p, r)) == BATCH_RUN) {
+            p->q->whole = first->max;
+            if (all_words(r, kind)) p->q->skip = p->q->tail = kind; else p->q->before = p->q->after = kind;
+            return k;
+        }
+    }
+    /* runs: a match has only word characters, so one that begins where a word does overlaps none that begins earlier */
+    k = try_row(p, part);
+    if (k == BATCH_FIXED) { p->q->before = before; p->q->after = after; return k; }     /* here each place is looked at */
+    if ((k == BATCH_RUN || k == BATCH_WORD) && !p->q->max) {
+        bool in = true;
+        const rx_hir *const only = one ? first : NULL;
+        if (only) in = in_words(only->kind == RX_H_REP ? only->u.sub : only, kind);
+        else in = in_words(first, kind) && in_words(last->kind == RX_H_REP ? last->u.sub : last, kind);
+        if (in) { p->q->before = before; p->q->after = left_after; p->q->tail = after; return k; }
+    }
+    /* words and a run: `before` belongs to the words */
+    const rx_hir *const start = before && after ? subs_from(p->x, h, 0, to) : part;
+    if (after && last->kind == RX_H_REP && last->min && in_words(last->u.sub, kind) && (k = try_phrase(p, before ? start : part)) && p->q->close == 0xFF) { p->q->after = left_after; p->q->tail = after; return k; }
+    /* a chain that begins with words, or with a run: then where that begins is known once the word after it is found */
+    if (after && (k = try_chain(p, before ? start : part)) && p->q->chain->v[0].words && ends_one_way(p->q, last, kind)) { p->q->after = left_after; p->q->tail = after; return k; }
+    if (before) {
+        uint8_t set[16] = {0};
+        const rx_hir *const merged = merge_start(p->x, part, kind, set);
+        if (merged && (k = try_chain(p, merged)) && !p->q->chain->v[0].words && (!after || ends_one_way(p->q, last, kind))) {
+            p->q->before = before; p->q->after = left_after; p->q->tail = after; p->q->starts = true;
+            memcpy(p->q->start, set, sizeof set);
+            return k;
+        }
+        if (in_words(first->kind == RX_H_REP ? first->u.sub : first, kind) && (k = try_chain(p, part)) && !p->q->chain->v[0].words && p->q->chain->v[0].min && (!after || ends_one_way(p->q, last, kind))) {
+            p->q->before = before; p->q->after = left_after; p->q->tail = after;
+            return k;
+        }
+    }
+    return BATCH_NONE;
+}
+
 void rx_batch_plan(rx_ctx *x, const rx_hir *h, uint32_t ngroups, bool rare, bool fast, bool copy, rx_batch *q)
 {
     row t = {.ngroups = ngroups};
     rx_batch_place place[PLACES] = {{FROM_START, 0}};
-    *q = (rx_batch){0};
     t.at = rx_alloc(x, (ngroups + (size_t)1) * sizeof *t.at);
-    memset(t.at, NOWHERE, (ngroups + (size_t)1) * sizeof *t.at);
+    const plan p = {x, ngroups, t.at, rare, fast, q, place};
     uint8_t kind = BATCH_NONE;
+    again(&p);
     if ((q->words = plan_words(x, h, ngroups, t.at, false))) {
         kind = BATCH_WORDS;
         place[1] = (rx_batch_place){FROM_END, 0};
-    } else {
-        memset(t.at, NOWHERE, (ngroups + (size_t)1) * sizeof *t.at);
-        if (lay_out(&t, h)) kind = shape_of(x, &t, q, place, rare);
-        if (!kind) {
-            *q = (rx_batch){0};
-            memset(t.at, NOWHERE, (ngroups + (size_t)1) * sizeof *t.at);
-            kind = plan_phrase(x, h, ngroups, t.at, q, place);
-        }
-        if (!kind) {
-            *q = (rx_batch){0};
-            memset(t.at, NOWHERE, (ngroups + (size_t)1) * sizeof *t.at);
-            kind = plan_chain(x, h, ngroups, t.at, fast, q);
-        }
-    }
+    } else if (!(kind = try_row(&p, h)) && !(kind = try_phrase(&p, h)) && !(kind = try_chain(&p, h))) kind = plan_bounded(&p, h);
     if (!kind) { *q = (rx_batch){0}; return; }
     if (copy) {                                 /* the HIR is not ours to keep */
         if (q->nranges) q->ranges = own_ranges(x, q->ranges, q->nranges);
@@ -893,6 +1060,58 @@ static ALWAYS size_t put(rx_match *restrict m, uint64_t bits, size_t at, bool en
     return n;
 }
 
+/* How many characters there are in valid UTF-8: the bytes that are not 80..BF. */
+static inline size_t count_chars(const uint8_t *hay, size_t at, size_t end, size_t stop)
+{
+    size_t n = 0;
+    for (; at < end && stop - at >= 16; at += 16) {
+        const uint32_t firsts = (uint32_t)_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128((const __m128i *)(const void *)(hay + at)), _mm_set1_epi8(-65)));
+        n += (size_t)__builtin_popcount(end - at < 16 ? firsts & ((1u << (end - at)) - 1) : firsts);
+    }
+    for (; at < end; at++) n += (hay[at] & 0xC0) != 0x80;
+    return n;
+}
+
+/* Whether \b of that kind holds at i. */
+static ALWAYS bool edge(uint8_t kind, const uint8_t *restrict hay, size_t len, size_t i)
+{
+    bool a = false, b = false;
+    if (i) { const uint8_t y = hay[i - 1]; a = y < 0x80 ? ascii_word(y) : kind == 2 && (rx_look_before(hay, i) & CTX_WORD_U); }
+    if (i < len) { const uint8_t y = hay[i]; b = y < 0x80 ? ascii_word(y) : kind == 2 && (rx_look_after(hay, len, i) & CTX_WORD_U); }
+    return a != b;
+}
+/* Where the character begins that ends at i, if i is within a word; else i. */
+static size_t back_in_word(uint8_t kind, const uint8_t *hay, size_t len, size_t begin, size_t i)
+{
+    if (i <= begin || i >= len || edge(kind, hay, len, i)) return i;
+    if (hay[i - 1] < 0x80) return ascii_word(hay[i - 1]) ? i - 1 : i;
+    size_t s = i - 1;
+    uint32_t cp;
+    while (s > begin && i - s < 4 && (hay[s] & 0xC0) == 0x80) s--;
+    return kind == 2 && rx_utf8_decode(hay + s, i - s, &cp) == i - s && (rx_look_before(hay, i) & CTX_WORD_U) ? s : i;
+}
+static __attribute__((noinline)) bool edges(const rx_batch *restrict q, const uint8_t *restrict hay, size_t len, size_t from, size_t to)
+{
+    return (!q->starts || (hay[from] < 0x80 && set_has(q->start, hay[from]))) && (!q->before || edge(q->before, hay, len, from)) && (!q->after || edge(q->after, hay, len, to));
+}
+/* Leaves the matches that are bounded as they should be, and not too long. */
+static __attribute__((noinline)) size_t bounded(const rx_batch *restrict q, const uint8_t *restrict hay, size_t len, size_t stop, rx_match *restrict m, size_t k)
+{
+    size_t n = 0;
+    const bool wide = q->high != HIGH_NONE && q->high != HIGH_BYTES;
+    const uint8_t before = q->before, after = q->after;
+    const size_t most = q->whole ? q->whole : SIZE_MAX;
+    for (size_t i = 0; i < k; i++) {
+        const rx_match x = m[i];
+        bool ok = x.end - x.start <= most || (wide && x.end - x.start <= 4 * most && count_chars(hay, x.start, x.end, stop) <= most);
+        if (q->skip && x.start && RX_UNLIKELY(hay[x.start - 1] >= 0x80)) ok = ok && edge(q->skip, hay, len, x.start);      /* what is not UTF-8 may hide a word before it */
+        if (before) ok = ok && edge(before, hay, len, x.start);
+        if (after) ok = ok && edge(after, hay, len, x.end);
+        m[n] = x;
+        n += ok;
+    }
+    return n;
+}
 static ALWAYS bool bounds(const rx_batch_words *restrict p, const uint8_t *restrict hay, size_t from, size_t to, size_t len)
 {
     if (p->before && from) {
@@ -989,18 +1208,6 @@ static ALWAYS bool is_word(const rx_batch_words *restrict p, uint32_t w, const u
 #pragma GCC pop_options
 #endif
 
-/* How many characters there are in valid UTF-8: the bytes that are not 80..BF. */
-static inline size_t count_chars(const uint8_t *hay, size_t at, size_t end, size_t stop)
-{
-    size_t n = 0;
-    for (; at < end && stop - at >= 16; at += 16) {
-        const uint32_t firsts = (uint32_t)_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128((const __m128i *)(const void *)(hay + at)), _mm_set1_epi8(-65)));
-        n += (size_t)__builtin_popcount(end - at < 16 ? firsts & ((1u << (end - at)) - 1) : firsts);
-    }
-    for (; at < end; at++) n += (hay[at] & 0xC0) != 0x80;
-    return n;
-}
-
 /* From runs with enough bytes to matches with the right number of characters. in: k runs; out: may be the same if there is no maximum. */
 static size_t by_length(const rx_batch *restrict q, const uint8_t *restrict hay, size_t stop, const rx_match *in, size_t k, rx_match *out, size_t cap, bool wider)
 {
@@ -1033,9 +1240,9 @@ static size_t by_length(const rx_batch *restrict q, const uint8_t *restrict hay,
 static size_t masked(const rx_batch *q, const rx_input *in, size_t at, rx_match *m, size_t k, size_t cap, rx_span *groups, size_t n, size_t *unsure)
 {
 #if RX_WITH_AVX2
-    if (rx_avx2()) return masked_32(q, in->hay, at, in->end, m, k, cap, unsure, groups, n);
+    if (rx_avx2()) return masked_32(q, in->hay, at, in->end, in->len, m, k, cap, unsure, groups, n);
 #endif
-    return masked_16(q, in->hay, at, in->end, m, k, cap, unsure, groups, n);
+    return masked_16(q, in->hay, at, in->end, in->len, m, k, cap, unsure, groups, n);
 }
 static size_t by_words(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n, size_t *unsure)
 {
@@ -1066,6 +1273,26 @@ static __attribute__((noinline)) size_t chain_search(const rx_batch *q, const rx
 }
 size_t rx_batch_search(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n, size_t *unsure, uint8_t *masks)
 {
+    rx_input later;
+    if (q->skip && in->start && in->start < in->end && in->start < in->len && !edge(q->skip, in->hay, in->len, in->start)) {      /* within a word: what is left of it is none */
+        later = *in;
+        while (later.start < in->end && !edge(q->skip, in->hay, in->len, later.start)) { later.start++; while (later.start < in->end && (in->hay[later.start] & 0xC0) == 0x80) later.start++; }
+        in = &later;
+    }
+    if (q->tail && in->end < in->len && in->end > in->start) {
+        size_t to = in->end;
+        uint32_t cp;
+        for (size_t k = 1; k < 4 && (in->hay[in->end] & 0xC0) == 0x80 && in->end - in->start >= k; k++) if (in->hay[in->end - k] >= 0xC0) {      /* the end is within a character */
+            if (rx_utf8_decode(in->hay + in->end - k, in->len - in->end + k, &cp) > k) to = in->end - k;
+            break;
+        }
+        for (size_t was = RX_NONE; to != was;) { was = to; to = back_in_word(q->tail, in->hay, in->len, in->start, was); }
+        if (to != in->end) {
+            if (in != &later) later = *in;
+            later.end = to;
+            in = &later;
+        }
+    }
     if (q->kind == BATCH_CHAIN) return chain_search(q, in, m, cap, groups, n, unsure, masks);
     enum { MIDS = 256, RAW = 128 };
     size_t mids[MIDS], k = 0;
@@ -1086,6 +1313,7 @@ size_t rx_batch_search(const rx_batch *q, const rx_input *in, rx_match *m, size_
         if (!k) return 0;
         at = to[k - 1].end;
         wider = wider && q->high != HIGH_BYTES;     /* there every byte counts */
+        if ((q->before || q->after || q->whole || q->skip == 2) && (q->kind == BATCH_RUN || q->kind == BATCH_WORD)) k = bounded(q, in->hay, in->len, in->end, to, k);
         if (q->max || wider) k = by_length(q, in->hay, in->end, to, k, q->max ? m : to, q->max ? cap : k, wider);     /* may leave none */
     }
     if (k > cap) k = cap;                       /* it stops after a block, not a match */

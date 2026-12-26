@@ -1060,6 +1060,8 @@ const rx_batch *rx_batch_of(const rx_regex *re) { return &re->batch; }
 size_t rx_reach(const rx_regex *re)
 {
     /* what a look-around looks at comes on top. For a run: the shortest there can be, and it is only a match if it is as long */
+    if ((re->batch.after || re->batch.tail) && re->batch.kind != BATCH_FIXED && (re->batch.kind != BATCH_CHAIN || re->batch.chain->open)) return 0;     /* where a run is cut off there is no match at all */
+    if (re->batch.whole) return re->reach ? re->reach + 16 : 0;
     if (re->batch.kind == BATCH_RUN || re->batch.kind == BATCH_WORD) return 4 * (size_t)re->batch.min + 16;
     /* the search takes a run that ends where it may not look for one without its end, and could then find another word in the one before it */
     if (re->batch.kind == BATCH_PHRASE && re->batch.close != 0xFF && re->batch.words->nested) return 0;

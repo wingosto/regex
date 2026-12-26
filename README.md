@@ -180,7 +180,8 @@ operations on those. `rx_describe(re).batch` (and the log) says which shape a pa
 | `pair` | `(\w+)=(\w+)` | two runs of the same class around one byte |
 | `words` | `error`, `timeout\|failed`, `(?i)session`, `\berrors?\b`, `gr[ae]y` | at most 64 words of at most 32 bytes, all told; `\b` before and after |
 | `phrase` | `error \w+`, `"name": "[^"]*"`, `id=(\d+)`, `error.*` | such words, `\b` before, then one class with `+` or `*`, greedy, then perhaps one ASCII byte that is not in it |
-| `chain` | `error (\w+) (\w+)`, `\w+@\w+\.com`, `"id": \d+, "name": "[^"]*"`, `(?:GET\|POST) +\S+ [0-9]{3}`, `error.*timeout`, `"name".*?"url"` | up to 16 parts, each at most 64 words or a run of one class with any limits; `\b` only at the start; if it begins with a run, a word comes next |
+| `chain` | `error (\w+) (\w+)`, `\w+@\w+\.com`, `"id": \d+, "name": "[^"]*"`, `(?:GET\|POST) +\S+ [0-9]{3}`, `error.*timeout`, `"name".*?"url"` | up to 16 parts, each at most 64 words or a run of one class with any limits; if it begins with a run, a word comes next |
+| with `\b` | `\b\w+\b`, `\b[A-Z]\w*\b`, `\b\w{5,8}\b`, `\b(?:ERROR\|WARN)\b.*` | one of these, with `\b` around it in most cases (see below) |
 | `none` | everything else | as fast as `rx_next` |
 
 Groups may be anywhere in these, but with `words` only around all of it, and in the words of a `phrase` only if there is one word. Sets have no shape. Longer patterns that begin with a literal have none
@@ -266,6 +267,12 @@ Batches of 256 against `find_iter` of the crate (which has no batches), MB/s on 
 | masks, 3 \w+ | `(\w+) (\w+) (\w+)` | 414 | 139 | 2.8 | 2.5 |
 | masks, unicode | `(\w+) (\w+) error`, frequent | 811 | 500 | 1.7 | 1.2 |
 | masks, json number | `"(\w+)": (\d+)` | 1017 | 1135 | 1.1 | 0.7 |
+| bound, \b\w+\b | `\b\w+\b` | 1216 | 95 | 13.0 | 9.7 |
+| bound, \b\w{5,8} | `\b\w{5,8}\b` | 1854 | 186 | 10.0 | 6.9 |
+| bound, \b[A-Z] | `\b[A-Z]\w*\b`, in real files | 3683 | 99 | 40.2 | 19.0 |
+| bound, hex | `\b0[xX][0-9a-fA-F]+\b`, in real files | 41040 | 24658 | 1.7 | 1.2 |
+| bound, error.* | `\b(?:error\|failed)\b.*` | 3054 | 348 | 8.1 | 6.2 |
+| bound, 2 spaces | ` {2,}`, in real files | 14826 | 9038 | 1.6 | 0.7 |
 | list, 20 words | 20 frequent words | 1427 | 63 | 17.2 | 15.2 |
 | list, 10 words | 10 frequent words | 1977 | 258 | 6.1 | 5.4 |
 | list, \b 12 | `\b(?:12 words)\b` | 1402 | 113 | 10.0 | 9.3 |
@@ -280,7 +287,7 @@ Batches of 256 against `find_iter` of the crate (which has no batches), MB/s on 
 | list, 10 absent | 10 names | 12494 | 15558 | 0.8 | 0.4 |
 | batch, email, no shape | `[a-z0-9.]+@[a-z0-9.]+\.[a-z]{2,4}` | 22502 | 22562 | 1.0 | 0.9 |
 
-The rows `gap`, `last`, `masks` and `list` were measured later than the others, on 2026-12-26, with the laptop running more slowly: compare ratios, not speeds. Until then the last column of `gap`, `last` and some of `list`
+The rows `gap`, `last`, `masks`, `bound` and `list` were measured later than the others, on 2026-12-26, with the laptop running more slowly: compare ratios, not speeds. Until then the last column of `gap`, `last` and some of `list`
 was wrong: it had the ratio to the version before.
 
 So it is about 10 times as fast or more where matches are frequent and the pattern is simple, and not elsewhere: a pattern that is searched for by a rare byte or literal already
@@ -296,8 +303,14 @@ or a nesting of more than 12 levels, there is no shape. Lists of 10 to 20 words 
 `"id": \d+, "name": "[^"]*"` lost about 6%, the others nothing that can be told from noise.
 
 `phrase` finds words in the same way and then looks for the end of the run, a vector at a time. The last run is remembered: what begins within it ends there too, so a text full
-of `a<` takes `a<[^>]*>` no longer than with `rx_next`. Not such a phrase: `[a-z]{2,}` or anything lazy as the run, more than one byte after it, or a `\b` after it. It is a function
+of `a<` takes `a<[^>]*>` no longer than with `rx_next`. Not such a phrase: `[a-z]{2,}` or anything lazy as the run, or more than one byte after it. It is a function
 of its own (`noinline`): as a part of the one for the other shapes, it made `words` slower by a tenth.
+
+`\b` at the start or the end of a pattern mostly says nothing that is not so anyway: `\w+` ends where a word ends, and the first one found begins where a word begins. Then it is left out, and matters only
+where a search starts or stops within a word (`skip`, `tail`). Else it is looked at for each match that was found (`edges`), which is right only if there is no other way to match there; so not after a lazy
+run or a gap, or before a run that can be empty. `\b\w{5,8}\b` is searched for as `\w{5,}`, and longer ones are dropped. That made such patterns 4 to 13 times as fast as before, and ` {2,}`, which now goes past blocks that
+have only short runs, 3.8 times (it was slower than Rust). Rust is measured with `find_iter`, one thread, as everywhere here. Without a shape are still `\b\w+\s*\(`, `\b(\w+)\s*=` and `\b[\w.-]+@`. After a byte that is not UTF-8, `\b` sees
+the character before it, as in Rust, so a run can begin where `\b` does not hold (`word_bounds()` in `tests/features.c`).
 
 `chain` is for what has only one way to match: what follows a run must not be able to begin with a member of it, unless the run has a fixed length, or words follow that it can have in it too (a gap, see below). The search finds the first word as `words` does, goes back over a run before it, and follows the parts after it. If there is a rare byte in a later part, it
 jumps from one of those to the next as long as that pays. What came after a run and did not match is not tried again from within the same run. Where many attempts fail close together the engines
@@ -348,7 +361,7 @@ pieces it goes across: a text full of `<` without an end takes no longer than wi
 
 It splits patterns with one of the shapes above, and those without empty matches whose matches are at most 4000 bytes long; also sets of those. `rx_describe(re).splits` says so.
 Not split either is a `phrase` with a byte at its end where one word can be found within another, as in `(?:a|ab)[^b]*b`, nor a `chain` that has a run without a limit and can have a
-line end in it, as `"id": \d+, "name": "[^"]*"` can. Others are: `error (\w+) (\w+)` with 8 threads is about 5.8 times as fast as with one, and 17 times as fast as Rust with one.
+line end in it, as `"id": \d+, "name": "[^"]*"` can, nor most patterns with a `\b` at the end, as `\b\w+\b`: a piece could stop within a word. Other chains are: `error (\w+) (\w+)` with 8 threads is about 5.8 times as fast as with one, and 17 times as fast as Rust with one.
 The others, such as `[a-z.]+@[a-z.]+\.com`, are searched by the calling thread alone, as are texts below 64 KB. There are no groups: `rx_captures` from the start of a match on finds them.
 Where a piece may begin within quotes, as with `"[^"]*"`, both cases are guessed, which costs half the speed. Each thread keeps the memory for the matches of a piece: 24 bytes each, at most 12 MB.
 If there is none, the threads take turns.

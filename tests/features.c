@@ -1570,7 +1570,7 @@ static void words_and(const char *shape, int kind)
         {"ab-(?i)as\\w*-", 0, P | F}, {"ab-(?i)as\\w*-a", 1, P | F}, {"(?i)as[- ]+(k|ab)[- ]", 1, F}, {"(?i)as-(?-i:[0-9])", 0, F}, {"[a-c]+-(?i:sk)", 1, F}, {"[a-c]+-(?i:s|abk)<", 1, F}, {"(?i)k<[^>]*>s", 1, F}, {"\\w+-(?i:s)", 1, P | F},
         {"ab[a-z]+-(?i:a(s))", 0, F}, {"[a-c]+-(?i-u:s)(?i:k)", 0, F}, {"(?i)[0-9]+s<", 0, F | P}, {"ab[^>]*(?i:s)", 0, F}, {"ab.*ab", 1, 0}, {"ab.*?ab", 1, 0},
         {"ab(.*)(foo|s)", 1, 0}, {"(ab|abs|b|ba|foo|k|s|sa|_|-a)-([a-z]+)<", 1, 0}, {"[ab]+-(?:ab|_|b|k|foo|7|=<|-|x|s)[0-9]*", 1, 0}, {"ab.*(?:foo|s|k|7|_|bab|bb|<|>|42)", 1, 0}, {"(ab)(.+?)(b)", 1, 0}, {"ab.*foo.*?s", 1, 0}, {"ab.*b[a-c]{3,}-", 1, 0}, {"a(?s:.*)b([ab]{4,})[^ab]*7", 1, 0}, {"a[^>]*b[^<]*?ab", 1, 0}, {"ab(?s:.*)foo([a-z]*)", 1, 0}, {"ab(?s:.*?)foobar[^a]*", 1, 0}, {"(ab|b) .*?(s|_)-", 1, 0}, {"[a-c]+-.*ab", 1, 0}, {"\\bab.*foo", 1, B}, {"(?i)ab.*foo", 1, F}, {"ab.{3,}a", 1, 0}, {"ab.{12,}?b", 1, 0}, {"a(?s-u:.)*b", 1, 0}, {"a(?-u:[^s])*?ab ", 1, 0},
-        {"ab.{13,}a", 0, 0}, {"ab.{0,9}a", 0, 0}, {".*ab", 0, 0}, {"ab.*(?i:as)", 0, F}, {"ab.*[ab]+", 0, 0}, {"ab.*-?ab", 1, 0}, {"ab.*(?:b|ba)-", 1, 0}, {"ab.*(?:b|ba)[0-9]", 0, 0}, {"ab.*foo.*[a-c]*ab", 0, 0}, {"[a-c]+ab", 0, 0}, {"ab[a-c]+?", 1, 0}, {"[a-c]+[0-9]+", 0, 0}, {"\\b[a-c]+-", 0, B}, {"ab-[a-c]+\\b", 0, B}, {"ab[a-c]+(?:-|-a)[0-9]", 0, 0}, {"ab[a-c]+(a|b)?", 0, 0}, {"(?:[a-c]-)+", 0, 0}, {"[a-c]+-|ab", 0, 0},
+        {"ab.{13,}a", 0, 0}, {"ab.{0,9}a", 0, 0}, {".*ab", 0, 0}, {"ab.*(?i:as)", 0, F}, {"ab.*[ab]+", 0, 0}, {"ab.*-?ab", 1, 0}, {"ab.*(?:b|ba)-", 1, 0}, {"ab.*(?:b|ba)[0-9]", 0, 0}, {"ab.*foo.*[a-c]*ab", 0, 0}, {"[a-c]+ab", 0, 0}, {"ab[a-c]+?", 1, 0}, {"[a-c]+[0-9]+", 0, 0}, {"\\b[a-c]+-", 1, B}, {"ab-[a-c]+\\b", 0, B}, {"ab[a-c]+(?:-|-a)[0-9]", 0, 0}, {"ab[a-c]+(a|b)?", 0, 0}, {"(?:[a-c]-)+", 0, 0}, {"[a-c]+-|ab", 0, 0},
         {"ab[0-9]+\\x00", 0, 0}, {"ab[0-9]+-[a-c]*\\x00", 1, 0}, {"_ *(?:\\x00|=)", 1, 0}, {"ab-* +[ab]+", 1, 0}, {"[ab]+ {2,}[ab]{1,3}_*", 1, 0}, {"([ab]+)( +)([a-z]+)", 1, 0}, {"([ab]+)(-+?)([0-9]{1,2})", 1, 0}, {"ab( {1,3})([ab]*)-{2,3}", 1, 0}, {"ab {33,}[ab]+", 1, 0}, {"(ab)( +)([0-9]+)", 1, 0}, {"(?:(z){0})ab-([a-c]+)=[0-9]*", 1, 0}, {"(?:(z){0})ab-([ab]+) ([a-z]*)", 1, 0}, {"7[a-c]*(?-i:s)(?i:k)", 1, F}, {"(?i)ab[0-9]+-[0-9]", 1, F},
         {"ab[^sS]+(?i:sa)", 0, F}, {"ab[\\x{e9}0-9]+[\\x{e9}a-c]+-", 0, 0}, {"[a-c]{2}ab[0-9]+", 0, 0}, {"ab[a-c]+[b-d]*-", 0, 0}, {"7-*(?:a\xC5\xBF" "b|(?i:as))[0-9b]+", 0, F}, {"7-*(?:a\xC5\xBF" "b|(?i:as))[0-9b]*", 0, F}, {"7-(?:a\xC5\xBF" "b|(?i:as))[0-9b]+", 0, F}};
     static const example more[] = {
@@ -1578,7 +1578,7 @@ static void words_and(const char *shape, int kind)
         {"\\bab_[ab]+", 1, B}, {"(?-u:\\b)ab[a-c]+", 1, 0}, {"(\\bab)(\\w+)", 1, B | P}, {"(?:ab|a)[s_]+", 1, 0}, {"(?:ab|a)[0-9]+", 1, 0}, {"(?:a|ab)[b-c]+-", 1, 0}, {"(?:ab|a)[^b]*b", 1, 0}, {"(ab|b)([s_ ]*)-", 1, 0}, {"(?:foo|foobar)[^r]*r", 1, 0},
         {"ab[^>]*>", 1, 0}, {"ab<([^<>]+)>", 1, 0}, {"abs? \\w+", 1, P}, {"aa[a]*", 1, 0}, {"ab(?-u:[^b]+)", 1, 0}, {"ab(?s-u:.)*", 1, 0}, {"ab[\\x{e9}a-c]+-", 1, 0}, {"(?-u:\\xC3)\\w+", 1, P}, {"(?-u:\\xC3|b)[^-]*-", 0, 0}, {"(?-u:\\xC3b?)[^-]*-", 1, 0}, {"\xC3\xA9\\w+", 1, P},
         {"(?i)ab-\\w+", 1, P | F}, {"(?i)as\\w+", 1, P | F}, {"(?i)(abs|k)([a-z]*)", 1, F}, {"(?i)\\bk[^k-]*-", 1, B | F}, {"(?i)as(?-i:[^-]*-)", 1, F}, {"a{31}b\\w*", 1, P},
-        {"ab\\w+?", 0, P}, {"ab\\w+\\b", 0, P | B}, {"ab[a-z]{2,}", 0, 0}, {"ab[^>]*>>", 0, 0}, {"ab[^>]*>a", 0, 0}, {"ab[a-z]+-[0-9]", 0, 0}, {"ab[a-z]+-\\w+", 0, P}, {"ab[a-z]*b", 0, 0}, {"(a(b))[s-t]+|c", 0, 0}, {"(ab)+s", 0, 0}, {"(a|b)(a|ab)[s]+", 0, 0}, {"(a|ab)(b|s)[-]+", 0, 0}, {"\\Bab[a-z]+", 0, B}, {"ab\\b[- ]+", 0, B}, {"a{33}b+", 0, 0}};
+        {"ab\\w+?", 0, P}, {"ab\\w+\\b", 1, P | B}, {"ab[a-z]{2,}", 0, 0}, {"ab[^>]*>>", 0, 0}, {"ab[^>]*>a", 0, 0}, {"ab[a-z]+-[0-9]", 0, 0}, {"ab[a-z]+-\\w+", 0, P}, {"ab[a-z]*b", 0, 0}, {"(a(b))[s-t]+|c", 0, 0}, {"(ab)+s", 0, 0}, {"(a|b)(a|ab)[s]+", 0, 0}, {"(a|ab)(b|s)[-]+", 0, 0}, {"\\Bab[a-z]+", 0, B}, {"ab\\b[- ]+", 1, B}, {"a{33}b+", 0, 0}};
     static const char *const text[] = {"a", "b", "ab", "A", "B", "s", "S", "k", "K", "_", " ", "-", "aba", "abs", "foo", "foobar", "aaaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "                                                                          ",
         "\xC3\xA9", "\xD1\x81", "\xE2\x80\x94", "\xC5\xBF", "\xE2\x84\xAA", "\xE2\x84\xA2", /* and not UTF-8: */ "\xC5", "\xE2\x84", "\xBF", "\xFF"};
     static const char *const other[] = {"a", "b", "ab", "ab-", "s", "a \"", "\"a\": \"", "\"", "<", ">", "_", " ", "-", "ab<", "ab_", "foo", "foobar", "7", "42", "k", "AB", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "\n", "                                                                                                                                ",
@@ -2017,6 +2017,86 @@ static void by_masks(void)
     CHECK(!wrong);
 }
 
+/* Patterns with \b, which is often left out or looked at only after a match is found: from any start to any end, also within a word or a
+ * character, with what is not UTF-8, words longer than a block, and with several threads. */
+static void word_bounds(void)
+{
+    static const char *const whole[] = {"\\b\\w+\\b", "\\b\\w{5,8}\\b", "\\b\\w{1,3}\\b", "\\b[A-Z]\\w*\\b", "\\b[a-c_]\\w*\\(", "\\b[A-Za-z_]\\w*\\(", "\\b([A-Z_a-z]\\w*)=(\\w+)", "\\b(([A-Zb-z])\\w*)=", "\\b(\\w+)=", "\\b(\\w*)=", "\\b0[xX][0-9a-f]+\\b", "\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", "#[0-9a-f]{3}\\b", "\\b(ab|c)\\b(.*)", "\\b(\\w+)\\.(\\w+)\\b", "\\b\\d{2}-\\d{2}\\b",
+        "\\d{1,2}:\\d{2}\\b", "\\b([a-c]\\w*)=\\w+", "\\b[a-c]+\\b", "\\b[a-c]{2,4}\\b", "\\w+\\b", "\\b\\w{2,}\\b", "[a-c]\\w*\\b", " {2,}", "a{3,}", "\\b\\w+=\\w+", "\\b\\w+=a", "\\b(\\w+) (\\w+)\\b", "\\b[A-Z][a-c]+\\b", "\\b\\d+\\b", "\\bab\\w+\\b", "ab[a-c]+\\b", "\\b(\\w+)@(\\w+)\\.(\\w{2,4})\\b", "\\b\\w* a", "\\b\\d{1,3}(?:ab|c)\\b"};
+    static const char *const edge[] = {"\\b", "\\b", "\\b", "", "(?-u:\\b)"}, *const cls[] = {"\\w", "\\w", "[a-c]", "\\d", "[a-c_1]", "[A-Z]", "(?-u:\\w)", "[\\w.-]", "[^\\W\\d]", "\\s", "[^ ]", "[^;]", "[ab]", "."},
+        *const times[] = {"+", "+", "*", "{2}", "{2,}", "{1,3}", "{2,5}", "", "+?", "?", "{40}"}, *const word[] = {"a", "ab", "0x", " ", "=", "(?:ab|c)", "(?:a|ab)", "(ab|1)", "-", "\\.", "@", "\\s*", "1"},
+        *const bits[] = {"a", "b", "c", "ab", "ab", "1", "12", "_", "A", "AB", "X", " ", " ", "  ", "=", "(", ".", "-", "@", "#", "0x", ":", "\n", "; ", "abc", "\xC3\xA9", "\xD9\xA3", "\xE2\x82\xAC", "\xF0\x9F\x98\x80", "\xCC\x81", "\xC5\xBF", "\xC3", "\xA9", "\xFF", "\xE2\x82", "c\xA9="};      /* the last: \b holds before the = */
+#define ONE_OF(v) v[rnd(sizeof v / sizeof *v)]
+    enum { N = 5, ROOM = 7000, CAP = 256 };
+#ifdef RX_GUARD
+    const int patterns = 500;
+#else
+    const int patterns = 5000;
+#endif
+    size_t wrong = 0;
+#if RX_BATCH && RX_WITH_AVX2
+    const int before = rx_avx2_known;
+#endif
+    for (int p = 0; p < patterns; p++) {
+        char pat[400], tmp[ROOM];
+        size_t k = (size_t)sprintf(pat, "%s", RX_WITH_UNICODE_PERL && RX_WITH_UNICODE_WORD_BOUNDARY && rnd(8) ? "" : "(?-u)");
+        if (rnd(3)) k += (size_t)sprintf(pat + k, "%s", ONE_OF(whole));
+        else {
+            k += (size_t)sprintf(pat + k, "%s", ONE_OF(edge));
+            for (uint32_t i = 1 + rnd(3); i-- > 0;) { if (rnd(3)) { const char *const c = ONE_OF(cls); k += (size_t)sprintf(pat + k, "(%s%s)", c, ONE_OF(times)); } else k += (size_t)sprintf(pat + k, "%s", ONE_OF(word)); }
+            k += (size_t)sprintf(pat + k, "%s", ONE_OF(edge));
+        }
+        rx_regex *re = make(pat, RX_BYTES), *vm = make(pat, RX_BYTES | RX_PIKE_ONLY);
+        rx_cache *const c = rx_cache_new(re), *const cv = rx_cache_new(vm);
+        rx_team *t = rx_team_new(re, 3);
+        size_t bad_here = 0;
+        for (int round = 0; round < 6; round++) {
+            const char *some[7];
+            for (int i = 0; i < 7; i++) some[i] = ONE_OF(bits);
+            const size_t want = rnd(round ? 300 : 5000);
+            size_t len = 0;
+            while (len < want) { const char *const s = round & 1 ? some[rnd(7)] : ONE_OF(bits); const size_t l = strlen(s); for (size_t n = rnd(60) ? 1 : 1 + rnd(300); n-- > 0 && len + l <= ROOM; len += l) memcpy(tmp + len, s, l); }
+            char *const hay = malloc(len + !len);
+            memcpy(hay, tmp, len);
+#if RX_BATCH && RX_WITH_AVX2
+            rx_avx2_known = rnd(3) ? before : 1;
+#endif
+#if RX_BATCH
+            rx_masks_after = rnd(2) ? 1 : 16;
+#endif
+            rx_iter it = rx_iter_of(hay, len), slow;
+            if (rnd(2)) it.in.start = rnd((uint32_t)len + 1);
+            if (!rnd(3)) it.in.end = it.in.start + rnd((uint32_t)(len - it.in.start) + 1);
+            slow = it;
+            rx_match m[CAP], one;
+            rx_span g[CAP * N], span[N];
+            const size_t cap = rnd(3) ? CAP : 1 + rnd(90);
+            const bool with = rnd(2);
+            bool ok = true;
+            for (size_t got = 1; ok && got;) {
+                got = rx_next_batch(re, c, &it, m, cap, with ? g : NULL, N);
+                for (size_t j = 0; ok && j < got; j++) ok = rx_next_captures(vm, cv, &slow, &one, span, N) && one.start == m[j].start && one.end == m[j].end && (!with || !memcmp(span, g + j * N, sizeof span));
+            }
+            bad_here += !(ok && !rx_next(vm, cv, &slow, &one));
+            if (round < 2) { rx_team_tune(t, 40 + rnd(500), rnd(700)); bad_here += !same_by_team(t, vm, cv, hay, len); }
+            free(hay);
+        }
+        if (bad_here) printf("%s: %zu wrong\n", pat, bad_here);
+        wrong += bad_here;
+        rx_team_free(t);
+        rx_cache_free(c); rx_cache_free(cv);
+        rx_free(re); rx_free(vm);
+    }
+#undef ONE_OF
+#if RX_BATCH && RX_WITH_AVX2
+    rx_avx2_known = before;
+#endif
+#if RX_BATCH
+    rx_masks_after = 16;
+#endif
+    CHECK(!wrong);
+}
+
 /* Lists of up to 64 words and some more, by themselves and with something around them. */
 static void random_lists(void)
 {
@@ -2314,6 +2394,7 @@ int main(void)
     made_tails();
     by_masks();
     random_lists();
+    word_bounds();
 #if RX_WITH_UNICODE_CASE
     cut_words();
     quiet_text();

@@ -346,6 +346,12 @@ typedef struct rx_batch_ {
     const rx_range *ranges;             /* HIGH_RANGES */
     uint32_t nranges, ngroups;
     const rx_batch_place (*groups)[2];
+    uint8_t  before, after;             /* \b there that has to be looked at: 1: ASCII, 2: Unicode. For words: see rx_batch_words */
+    uint8_t  skip;                      /* begins with \b\w+, and \b is left out: only where a search starts within a word that matters. Same values */
+    uint8_t  tail;                      /* the same with \w+\b at the end, and a search that ends within a word */
+    bool     starts;                    /* BATCH_CHAIN that begins with a run: it has to begin with one of `start` */
+    uint32_t whole;                     /* BATCH_RUN: matches are whole words of at most so many characters; 0: no limit */
+    uint8_t  start[16];
 } rx_batch;
 #if RX_BATCH
 /* rare: every match has a word in it, or is one of a few: they are searched for faster than this can look at the text. fast: the engines

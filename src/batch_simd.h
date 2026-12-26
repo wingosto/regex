@@ -89,7 +89,7 @@ static ALWAYS size_t NAME(runs)(const rx_batch *restrict q, const uint8_t *restr
     uint32_t idle = 0;
     for (; at < end && ne < want && ns + slack <= cap; at += 64) {
         BLOCK;
-        uint64_t in = NAME(in)(x, q->set[0]) & here, all = 0, f = 0;
+        uint64_t in = (mode == MODE_LONG && q->sure < 0x80 ? NAME(is)(x, q->sure) : NAME(in)(x, q->set[0])) & here, all = 0, f = 0;
         const uint64_t ascii = in;
         if (wide) { WITH_HIGH(in) }
         if (counts && wide) *wider |= in != ascii;
@@ -134,6 +134,7 @@ static ALWAYS size_t NAME(runs)(const rx_batch *restrict q, const uint8_t *restr
                 left -= k;
             }
         }
+        if (mode == MODE_LONG && !(in | carry)) continue;       /* only short ones, as with two spaces or more */
         const uint64_t before = in << 1 | carry;
         carry = in >> 63;
         ns += put(m + ns, in & ~before, at - off, false);
@@ -144,7 +145,7 @@ static ALWAYS size_t NAME(runs)(const rx_batch *restrict q, const uint8_t *restr
 }
 
 /* Two runs around one byte that is not in them: from those bytes outwards, as they can be far fewer than runs. mid: where the byte is. */
-static ALWAYS size_t NAME(pair)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, rx_match *restrict m, size_t cap, size_t want, size_t *restrict mid, bool wide)
+static ALWAYS size_t NAME(pair)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len, rx_match *restrict m, size_t cap, size_t want, size_t *restrict mid, bool wide, bool bound)
 {
     size_t n = 0, last = at, run = at, open = RX_NONE, between = 0;     /* run: where the one that reaches the end of a block began. open: a match whose second run may go on */
     uint64_t carry = 0, over = 0;
@@ -173,6 +174,7 @@ static ALWAYS size_t NAME(pair)(const rx_batch *restrict q, const uint8_t *restr
             const uint64_t below = out & (((uint64_t)1 << i) - 1), above = out & ~(uint64_t)1 << i;
             const size_t start = below ? at + 64 - (size_t)__builtin_clzll(below) : carry ? run : at;
             if (start < last) continue;                 /* that run is the second of the last match */
+            if (bound && !edge(q->before, hay, len, start)) continue;
             if (!above) { open = start; between = at + i; break; }
             const uint32_t e = (uint32_t)__builtin_ctzll(above);
             if (e == i + 1) continue;
@@ -263,7 +265,7 @@ static ALWAYS size_t NAME(between)(const rx_batch *restrict q, const uint8_t *re
 
 /* Where one byte of each set after the other ends. *unsure: see rx_batch_search. sets, fours: how many, and how many times four items each has;
  * 0: look it up. As constants they leave no branch but those on what the text has, which made dates 1.1 and hex 1.3 times as fast. */
-static ALWAYS size_t NAME(fixed)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, rx_match *restrict m, size_t cap, size_t want, size_t *unsure, uint32_t sets, uint32_t fours)
+static ALWAYS size_t NAME(fixed)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len_all, rx_match *restrict m, size_t cap, size_t want, size_t *unsure, uint32_t sets, uint32_t fours)
 {
     size_t n = 0, last = at;
     uint32_t idle = 0;
@@ -322,6 +324,7 @@ static ALWAYS size_t NAME(fixed)(const rx_batch *restrict q, const uint8_t *rest
         for (; hit; hit &= hit - 1) {
             const size_t e = at + (size_t)__builtin_ctzll(hit) + 1;
             if (e - len < last) continue;
+            if ((q->before | q->after) && !edges(q, hay, len_all, e - len, e)) continue;
             m[n++] = (rx_match){e - len, e, 0};
             last = e;
         }
@@ -684,9 +687,9 @@ static inline size_t run_back(const uint64_t *restrict b, size_t pos, size_t low
 #endif
 /* The chain, by masks: every place where its first steps can end is found at once, a few operations for each 64 bytes, and only from there it
  * goes back to where they begin. As there is one way to match, those that begin later do not end earlier. */
-static __attribute__((noinline)) size_t NAME(masked)(const rx_batch *restrict all, const uint8_t *restrict hay, const size_t at, size_t end, rx_match *restrict m, size_t n, size_t want, size_t *unsure, rx_span *restrict groups, size_t ngroups)
+static __attribute__((noinline)) size_t NAME(masked)(const rx_batch *restrict all, const uint8_t *restrict hay, const size_t at, size_t end, size_t len_all, rx_match *restrict m, size_t n, size_t want, size_t *unsure, rx_span *restrict groups, size_t ngroups)
 {
-    const bool stay = rx_masks_after == 1;
+    const bool stay = rx_masks_after == 1, checks = all->before || all->after || all->starts;
     size_t seen = 0, looked = 0;                /* attempts, in so many blocks */
     enum { KEPT = 64, MOST = 64 };              /* blocks: before those looked at, and of those */
     const rx_batch_chain *const restrict c = all->chain;
@@ -795,6 +798,7 @@ static __attribute__((noinline)) size_t NAME(masked)(const rx_batch *restrict al
             }
             if (k->steps == c->n) begin[c->n] = to;
             else if ((z = NAME(steps)(c, k->steps, hay, to, end, &runs, begin, false)) == RX_NONE) continue;
+            if (checks && !edges(all, hay, len_all, s, z)) continue;
             if (groups) {
                 rx_span *const g = groups + n * ngroups;
                 if (ngroups) g[0] = (rx_span){s, z};
@@ -846,6 +850,7 @@ static ALWAYS size_t NAME(words)(const rx_batch *restrict all, const uint8_t *re
     if (gaps && c->must != 0xFF && next_byte(hay, at, end, c->must) == RX_NONE) return 0;
     bool jump = link && c->rare != 0xFF;
     const bool deep = link && c->n > 3;         /* else what matches takes no longer than by masks */
+    const bool checks = (link || run) && (all->before || all->after || all->starts);
     const uint32_t masks_after = link ? rx_masks_after : 0;
     size_t tried = 0, since = at;               /* attempts, all of them, since the search was there */
     size_t sixteen = at;                        /* where the last 16 attempts that failed began */
@@ -982,13 +987,13 @@ static ALWAYS size_t NAME(words)(const rx_batch *restrict all, const uint8_t *re
                         idle = 0;
                         begin[0] = begin[lead] = s;
                         if (lead && (begin[0] = NAME(run_start)(&c->v[0], hay, last, s)) == RX_NONE) goto next;
-                        if ((z = NAME(steps)(c, lead + 1u, hay, e, end, &runs, begin, gaps)) != RX_NONE) break;
+                        if ((z = NAME(steps)(c, lead + 1u, hay, e, end, &runs, begin, gaps)) != RX_NONE && (!checks || edges(all, hay, len, begin[0], z))) break;
                     } else
                     if (!run) { z = e; break; }
                     else {
                         if (run_from <= e && e <= run_to) z = run_to;       /* and that was no match, or this would not be tried */
                         else { z = NAME(run_end)(all->set[0], all->high, all->ranges, all->nranges, hay, e, end); run_from = e; run_to = z; }
-                        if (z - e >= all->min && (all->close == 0xFF || (z < end && hay[z++] == all->close))) break;
+                        if (z - e >= all->min && (all->close == 0xFF || (z < end && hay[z++] == all->close)) && (!checks || edges(all, hay, len, s, z))) break;
                     }
                 }
                 if (single || !(left &= left - 1)) goto next;
@@ -1095,14 +1100,18 @@ static size_t NAME(batch)(const rx_batch *q, const uint8_t *hay, size_t at, size
     case BATCH_FIXED:
 #if W == 32
         switch (q->fours ? q->nsets * 2 + q->fours : 0) {
-        case 3: return NAME(fixed)(q, hay, at, end, m, cap, want, unsure, 1, 1);
-        case 4: return NAME(fixed)(q, hay, at, end, m, cap, want, unsure, 1, 2);
-        case 5: return NAME(fixed)(q, hay, at, end, m, cap, want, unsure, 2, 1);
-        case 6: return NAME(fixed)(q, hay, at, end, m, cap, want, unsure, 2, 2);
+        case 3: return NAME(fixed)(q, hay, at, end, len, m, cap, want, unsure, 1, 1);
+        case 4: return NAME(fixed)(q, hay, at, end, len, m, cap, want, unsure, 1, 2);
+        case 5: return NAME(fixed)(q, hay, at, end, len, m, cap, want, unsure, 2, 1);
+        case 6: return NAME(fixed)(q, hay, at, end, len, m, cap, want, unsure, 2, 2);
         }
 #endif
-        return NAME(fixed)(q, hay, at, end, m, cap, want, unsure, 0, 0);
-    default:          return q->high ? NAME(pair)(q, hay, at, end, m, cap, want, mid, true) : NAME(pair)(q, hay, at, end, m, cap, want, mid, false);
+        return NAME(fixed)(q, hay, at, end, len, m, cap, want, unsure, 0, 0);
+#define PAIR(bound) return q->high ? NAME(pair)(q, hay, at, end, len, m, cap, want, mid, true, bound) : NAME(pair)(q, hay, at, end, len, m, cap, want, mid, false, bound)
+    default:
+        if (q->before) PAIR(true);
+        PAIR(false);
+#undef PAIR
     }
 }
 #undef BLOCK
