@@ -9,7 +9,7 @@ Nothing has been measured on Linux, macOS or ARM.
 - 61 everyday patterns, in batches (`rx_next_batch`): 3.0 times as fast on average (geometric mean), 8 of them 10 times or more, 1 slower.
 - The same with one search after the other (`rx_next`), as Rust does it: 1.9 times; 5 slower.
 - 10 times and more is for simple patterns with frequent matches, such as `\w+`. Where a rare byte or literal leads to the matches, both are about as fast as memory and vectors allow.
-- With 8 threads (`rx_team_find`) dates are found 35 times as fast as by Rust with one. A Rust program could split its text by itself; the crate has no call for it.
+- `rx_team_find` splits one large text among threads. It is compared only with our own single thread: 3.5 to 6.7 times as fast with 8 threads. A Rust program could split its text too; that has not been measured.
 
 **How to read them.** This laptop's clock changes: the same program gives half or twice these numbers at other times. So the two are run in turns and the ratio is the median of
 those pairs, which can differ a little from the quotient of the two speeds beside it. Compare ratios, not speeds, and take 10% for noise. Both programs look at where each match starts.
@@ -268,28 +268,28 @@ Tried, and slower: 256 bytes at a time for lists of absent words; writing one or
 
 ## Several cores
 
-MB/s of `rx_team_find` on 64 MB of text by number of threads, medians of 5 rounds in turns. Rust runs on one core here:
+MB/s of `rx_team_find` on 64 MB of text by number of threads, medians of 5 rounds in turns. The last column compares 8 threads with our own one:
 
-| pattern | Rust, 1 thread | 1 | 4 | 8 | 16 | 8, all into one array | 8 threads / Rust |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `\d{4}-\d{2}-\d{2}` | 1104 | 6272 | 22746 | 38498 | 48503 | 31484 | 34.9 |
-| `\w+` | 110 | 2001 | 7610 | 12751 | 13984 | 5986 | 115.9 |
-| `[A-Za-z_][A-Za-z0-9_]*` | 153 | 2352 | 8798 | 14688 | 18444 | 8877 | 96.0 |
-| `"[^"]*"` | 421 | 3460 | 6785 | 12015 | 14625 | 11242 | 28.5 |
-| `"\w+"` | 755 | 2272 | 9010 | 15023 | 23023 | 14596 | 19.9 |
-| `\{[^{}]*\}` | 369 | 4546 | 18010 | 30236 | 40647 | 29937 | 81.9 |
-| `[0-9a-f]{8}` | 768 | 10516 | 35858 | 53092 | 57599 | 53126 | 69.1 |
-| `\w+\.\w+` | 4073 | 10282 | 33953 | 50740 | 56418 | 50209 | 12.5 |
-| `connection` | 5716 | 8092 | 28678 | 47447 | 58780 | 42925 | 8.3 |
-| `(?i)session` | 1561 | 7439 | 27492 | 44523 | 55102 | 40393 | 28.5 |
-| `timeout\|warning\|error\|failed` | 1113 | 4175 | 15823 | 27049 | 37281 | 23803 | 24.3 |
-| `\berror\b` | 2862 | 7177 | 26786 | 44790 | 55457 | 40684 | 15.6 |
-| `error \w+` | 2091 | 6579 | 18797 | 33452 | 52585 | 32479 | 16.0 |
-| `error.*` | 920 | 5860 | 18143 | 32136 | 51409 | 31040 | 34.9 |
-| `"name": "[^"]*"` | 2185 | 7379 | 21362 | 37173 | 55683 | 35818 | 17.0 |
+| pattern | 1 | 4 | 8 | 16 | 8, all into one array | 8 threads / 1 |
+|---|---:|---:|---:|---:|---:|---:|
+| `\d{4}-\d{2}-\d{2}` | 6272 | 22746 | 38498 | 48503 | 31484 | 6.1 |
+| `\w+` | 2001 | 7610 | 12751 | 13984 | 5986 | 6.4 |
+| `[A-Za-z_][A-Za-z0-9_]*` | 2352 | 8798 | 14688 | 18444 | 8877 | 6.2 |
+| `"[^"]*"` | 3460 | 6785 | 12015 | 14625 | 11242 | 3.5 |
+| `"\w+"` | 2272 | 9010 | 15023 | 23023 | 14596 | 6.6 |
+| `\{[^{}]*\}` | 4546 | 18010 | 30236 | 40647 | 29937 | 6.7 |
+| `[0-9a-f]{8}` | 10516 | 35858 | 53092 | 57599 | 53126 | 5.0 |
+| `\w+\.\w+` | 10282 | 33953 | 50740 | 56418 | 50209 | 4.9 |
+| `connection` | 8092 | 28678 | 47447 | 58780 | 42925 | 5.9 |
+| `(?i)session` | 7439 | 27492 | 44523 | 55102 | 40393 | 6.0 |
+| `timeout\|warning\|error\|failed` | 4175 | 15823 | 27049 | 37281 | 23803 | 6.5 |
+| `\berror\b` | 7177 | 26786 | 44790 | 55457 | 40684 | 6.2 |
+| `error \w+` | 6579 | 18797 | 33452 | 52585 | 32479 | 5.1 |
+| `error.*` | 5860 | 18143 | 32136 | 51409 | 31040 | 5.5 |
+| `"name": "[^"]*"` | 7379 | 21362 | 37173 | 55683 | 35818 | 5.0 |
 
 What limits it is the memory for the fast ones, and that 16 threads share 8 cores. Short texts gain little: at 64 KB 8 threads are about 1.2 times as fast as one and 16 no faster; at 256 KB 8 are about 3 times as fast.
-`error (\w+) (\w+)` with 8 threads is about 5.8 times as fast as with one, and 17 times as fast as Rust with one.
+`error (\w+) (\w+)` with 8 threads is about 5.8 times as fast as with one.
 
 ## Compiling, first search and memory
 
