@@ -1134,6 +1134,201 @@ static __attribute__((noinline)) size_t NAME(gapped)(const rx_batch *restrict q,
     return NAME(links)(q, hay, at, end, len, m, want, groups, n, unsure, true);
 }
 
+/* ---- BATCH_PARTS ---------------------------------------------------------------------------- */
+
+/* Where step v ends if it begins at `at`; RX_NONE: there are too few of them. */
+static ALWAYS size_t NAME(part_end)(const rx_batch_step *restrict v, const uint8_t *restrict hay, size_t at, size_t end)
+{
+    if (!v->max) {
+        size_t z = at;
+        if (RX_LIKELY(end - at >= 16)) {        /* most are short */
+            static const uint8_t bit[16] = {1, 2, 4, 8, 16, 32, 64, 128};
+            const rx_v16 x = V16_LOAD(hay + at);
+            const uint32_t out = V16_BITS(V16_EQ(V16_AND(V16_SHUFFLE(V16_LOAD(v->set), x), V16_SHUFFLE(V16_LOAD(bit), V16_AND(V16_HIGH(x), V16_SET1(15)))), V16_SET1(0)));
+            if (out) { z += (size_t)__builtin_ctz(out); if (hay[z] < 0x80 || !v->high) return z - at < v->min ? RX_NONE : z; }
+        }
+        return limited(v, hay, at, NAME(run_end)(v->set, v->high, v->ranges, v->nranges, hay, z, end));
+    }
+    uint32_t n = 0;
+    for (; n < v->max && at < end; n++) {
+        const uint8_t b = hay[at];
+        size_t k = 1;
+        if (b < 0x80) { if (!set_has(v->set, b)) break; }
+        else if (!v->high || (v->high != HIGH_BYTES && !(k = high_member(v->high, v->ranges, v->nranges, hay, at, end)))) break;
+        at += k;
+    }
+    return n < v->min ? RX_NONE : at;
+}
+/* The steps from i on, at `at`: where the match ends, or RX_NONE. begin: where each step does, and at last that end; NULL: not wanted. */
+static ALWAYS size_t NAME(parts_on)(const rx_batch_parts *restrict p, uint32_t i, const uint8_t *restrict hay, size_t at, size_t end, size_t *restrict begin)
+{
+    for (; i < p->n; i++) {
+        const rx_batch_part *const v = &p->v[i];
+        if (begin) begin[i] = at;
+        if (v->kind == PART_RUN) { if ((at = NAME(part_end)(&v->run, hay, at, end)) == RX_NONE) return RX_NONE; continue; }
+        const uint32_t in = v->inside;
+        for (;;) {
+            size_t e = at;
+            for (uint32_t k = 1; k <= in; k++) {
+                if (begin) begin[i + k] = e;
+                if ((e = NAME(part_end)(&v[k].run, hay, e, end)) == RX_NONE) break;
+            }
+            if (e == RX_NONE) {
+                if (begin && v->kind == PART_OPT) for (uint32_t k = 1; k <= in; k++) begin[i + k] = RX_NONE;       /* in the others no group begins */
+                break;
+            }
+            at = e;
+            if (v->kind == PART_OPT) break;
+        }
+        i += in;
+    }
+    if (begin) begin[i] = at;
+    return at;
+}
+/* The steps before the key, from there back: where the match begins, but not before `last`. */
+static ALWAYS size_t NAME(part_start)(const rx_batch_step *restrict v, const uint8_t *restrict hay, size_t last, size_t s)
+{
+    if (!v->max || v->max > 8 || (s > last && hay[s - 1] >= 0x80)) return NAME(run_start)(v, hay, last, s);
+    uint32_t n = 0;
+    for (; n < v->max && s > last; n++, s--) {
+        const uint8_t b = hay[s - 1];
+        if (b >= 0x80) { rx_batch_step rest = *v; rest.min = v->min > n ? v->min - n : 0; rest.max = v->max - n; return NAME(run_start)(&rest, hay, last, s); }
+        if (!set_has(v->set, b)) break;
+    }
+    return n < v->min ? RX_NONE : s;
+}
+static ALWAYS size_t NAME(parts_back)(const rx_batch_parts *restrict p, const uint8_t *restrict hay, size_t s, size_t last)
+{
+    for (uint32_t i = p->key; i-- > 0;) {
+        const rx_batch_part *const v = &p->v[i];
+        if (!v->of) { if ((s = NAME(part_start)(&v->run, hay, last, s)) == RX_NONE) return RX_NONE; continue; }
+        const uint32_t g = v->of - 1u;
+        size_t b = s;
+        for (; i > g && b != RX_NONE; i--) b = NAME(part_start)(&p->v[i].run, hay, last, b);
+        if (b != RX_NONE) s = b;
+        i = g;
+    }
+    return s;
+}
+/* A bit for each byte from q on that can be the key. two: also looks at `second`, by the top bit of each byte: what is not ASCII may be one. */
+static ALWAYS NAME(block) NAME(keys)(const rx_batch_parts *restrict p, const uint8_t *restrict q, bool two)
+{
+    static const uint8_t bit[16] = {1, 2, 4, 8, 16, 32, 64, 128};
+    const V low = SET1(p->low), byte = SET1(p->byte);
+    NAME(block) x = NAME(load)(q);
+    for (size_t i = 0; i < 64 / W; i++) x.v[i] = EQ(OR(x.v[i], low), byte);
+    if (!two) return x;
+    const V t = HALVES(p->second), b = HALVES(bit);
+    const NAME(block) y = NAME(load)(q + p->off);
+    for (size_t i = 0; i < 64 / W; i++) {
+        V in = XOR(EQ(AND(SHUFFLE(t, y.v[i]), SHUFFLE(b, AND(HIGH(y.v[i]), SET1(15)))), SET1(0)), SET1(0xFF));
+        if (p->high) in = OR(in, y.v[i]);
+        if (p->via) for (int k = p->off > 0 ? 1 : p->off + 1; k < (p->off > 0 ? p->off : 0); k++) in = OR(in, LOAD(q + (ptrdiff_t)(i * W) + k));
+        x.v[i] = AND(x.v[i], in);
+    }
+    return x;
+}
+/* The next places from *at on that can be the key, as bits from there; 0: there are none. */
+static ALWAYS uint64_t NAME(next_keys)(const rx_batch_parts *restrict p, const uint8_t *restrict hay, size_t *restrict at, size_t end, bool two, bool starts)
+{
+    const rx_batch_step *const v = &p->v[p->key].run;
+    size_t i = *at;
+    for (; i < end; i += 64) {
+        uint64_t e = 0;
+        if (RX_LIKELY(i >= PART_NEAR && end - i >= 64 + PART_NEAR)) {
+            if (starts) {
+                const NAME(block) x = NAME(load)(hay + i);
+                const uint64_t in = NAME(in)(x, v->set);
+                e = in & ~(in << 1 | set_has(v->set, hay[i - 1]));
+                if (v->high) e |= NAME(leads)(x, p->lead);
+            } else {
+                for (uint32_t idle = 0; end - i >= 128 + PART_NEAR; idle++) {
+                    if (idle == IDLE && !p->low) {          /* none for a while: just that byte is found faster */
+                        const size_t far = next_byte(hay, i, end, p->byte);
+                        if (far == RX_NONE) { *at = end; return 0; }
+                        if (far - i >= 64) { i = far - far % 64 + i % 64; if (i > far) i -= 64; }
+                        idle = 0;
+                        if (end - i < 128 + PART_NEAR) break;
+                    }
+                    const NAME(block) x = NAME(keys)(p, hay + i, two), y = NAME(keys)(p, hay + i + 64, two);
+                    V any = OR(x.v[0], y.v[0]);
+                    for (size_t k = 1; k < 64 / W; k++) any = OR(any, OR(x.v[k], y.v[k]));
+                    if (!BITS(any)) { i += 128; continue; }
+                    if (!(e = NAME(bits)(x))) { i += 64; e = NAME(bits)(y); }
+                    break;
+                }
+                if (!e && end - i >= 64 + PART_NEAR) e = NAME(bits)(NAME(keys)(p, hay + i, two));
+                else if (!e) { i -= 64; continue; }          /* near the end: byte by byte */
+            }
+        } else for (size_t k = 0; k < 64 && k < end - i; k++) {          /* the start and the end of the text */
+            const uint8_t b = hay[i + k];
+            const bool in = !starts ? (b | p->low) == p->byte : b >= 0x80 ? v->high != HIGH_NONE : set_has(v->set, b) && !(i + k && hay[i + k - 1] < 0x80 && set_has(v->set, hay[i + k - 1]));
+            e |= (uint64_t)in << k;
+        }
+        if (e) { *at = i; return e; }
+    }
+    *at = end;
+    return 0;
+}
+static ALWAYS size_t NAME(parts_by)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, rx_match *restrict m, size_t cap, rx_span *restrict groups, size_t ngroups, bool starts)
+{
+    enum { FAILS = 16, APART = 256 };           /* so many that are no match, closer together than this: it is worth to look at `second`, unless that does not help */
+    const rx_batch_parts *const restrict p = q->parts;
+    size_t n = 0, last = at, since = at, before = 0, fails = 0;
+    bool two = false, help = p->off != 0, first = starts;           /* first: a run can start at `last` though there is more of it before that */
+    uint64_t e = 0;
+    while (n < cap) {
+        size_t k = last;
+        if (starts && first) first = false;
+        else {
+            if (!e) { if (!(e = NAME(next_keys)(p, hay, &at, end, two, starts))) break; }
+            k = at + (size_t)__builtin_ctzll(e);
+            e &= e - 1;
+            if (!e) at += 64;
+            if (k < last) continue;
+        }
+        size_t z = NAME(parts_on)(p, p->key, hay, k, end, NULL), s = z == RX_NONE ? RX_NONE : NAME(parts_back)(p, hay, k, last);
+        if (s == RX_NONE) {
+            if (++fails < FAILS) continue;
+            const size_t apart = k - since;
+            if (two) help = apart > 2 * before;     /* it stays if there are half as many now */
+            else before = apart;
+            two = help && (two || apart < FAILS * APART);
+            since = k;
+            fails = 0;
+            continue;
+        }
+        if (RX_UNLIKELY(p->look)) for (size_t i = k + 1, to = end - s > p->look ? s + p->look : end; i < to; i++) {       /* one with its key later, that begins earlier */
+            if (to - i >= 16) {
+                const uint32_t in = V16_BITS(V16_EQ(V16_OR(V16_LOAD(hay + i), V16_SET1(p->low)), V16_SET1(p->byte)));
+                if (!in) { i += 15; continue; }
+                i += (size_t)__builtin_ctz(in);
+            } else if ((hay[i] | p->low) != p->byte) continue;
+            const size_t s2 = NAME(parts_back)(p, hay, i, last), z2 = s2 < s ? NAME(parts_on)(p, p->key, hay, i, end, NULL) : RX_NONE;
+            if (z2 != RX_NONE) { s = s2; z = z2; }
+        }
+        if (groups) {
+            size_t begin[PART_STEPS + 1];
+            rx_span *const g = groups + n * ngroups;
+            NAME(parts_on)(p, 0, hay, s, end, begin);
+            if (ngroups) g[0] = (rx_span){s, z};
+            for (size_t i = 1; i < ngroups; i++) {
+                const bool is = i < q->ngroups && p->at[i][0] != NOWHERE && begin[p->at[i][0]] != RX_NONE;
+                g[i] = is ? (rx_span){begin[p->at[i][0]], begin[p->at[i][1]]} : (rx_span){RX_NONE, RX_NONE};
+            }
+        }
+        m[n++] = (rx_match){s, z, 0};
+        last = z;
+        if (starts) first = z < end && (hay[z] >= 0x80 || set_has(p->v[p->key].run.set, hay[z]));
+    }
+    return n;
+}
+
+static __attribute__((noinline)) size_t NAME(parts)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, rx_match *restrict m, size_t cap, rx_span *restrict groups, size_t ngroups)
+{
+    return q->parts->starts ? NAME(parts_by)(q, hay, at, end, m, cap, groups, ngroups, true) : NAME(parts_by)(q, hay, at, end, m, cap, groups, ngroups, false);
+}
+
 static size_t NAME(batch)(const rx_batch *q, const uint8_t *hay, size_t at, size_t end, size_t len, rx_match *m, size_t cap, size_t want, size_t *mid, size_t *unsure, bool *wider)
 {
     switch (q->kind) {

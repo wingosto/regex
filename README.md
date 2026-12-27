@@ -221,11 +221,12 @@ operations on those. `rx_describe(re).batch` (and the log) says which shape a pa
 | `words` | `error`, `timeout\|failed`, `(?i)session`, `\berrors?\b`, `gr[ae]y` | at most 64 words of at most 32 bytes, all told; `\b` before and after |
 | `phrase` | `error \w+`, `"name": "[^"]*"`, `id=(\d+)`, `error.*` | such words, `\b` before, then one class with `+` or `*`, greedy, then perhaps one ASCII byte that is not in it |
 | `chain` | `error (\w+) (\w+)`, `\w+@\w+\.com`, `"id": \d+, "name": "[^"]*"`, `(?:GET\|POST) +\S+ [0-9]{3}`, `error.*timeout`, `"name".*?"url"`, `[a-z_]\w*\s*\(`, `(\w+)\s*=\s*([^;]+);` | up to 16 parts, each at most 64 words or a run of one class with any limits; it may begin with several runs that have nothing in common, but has some word |
+| `parts` | `\d+(?:\.\d+)?`, `\d{1,2}:\d{2}(?::\d{2})?`, `\$\d+(?:\.\d{2})?`, `\d{1,3}(?:,\d{3})+` | up to 40 runs, of which some in a row can be missing (`?`) or repeated (`*`, `+`), if the next character always tells which way to go |
 | with `\b` | `\b\w+\b`, `\b[A-Z]\w*\b`, `\b\w{5,8}\b`, `\b(?:ERROR\|WARN)\b.*` | one of these, with `\b` around it in most cases (see below) |
 | `none` | everything else | one search after the other |
 
 Groups may be anywhere in these, but with `words` only around all of it, and in the words of a `phrase` only if there is one word. Sets have no shape. Longer patterns that begin with a literal have none
-either where the literal search is faster. Where masks cannot tell, as in `fixed` at a member that is not ASCII, the engines look at that part of the text, and at more and more if
+either where the literal search is faster, and `parts` leaves all patterns with a rare literal to the engines. Where masks cannot tell, as in `fixed` at a member that is not ASCII, the engines look at that part of the text, and at more and more if
 it goes on like that.
 
 Limits are cheap: a run of at least n is what is left of a mask after shifting it n - 1 times and keeping what is in all; so short runs need no branch. Only if there are characters
@@ -250,6 +251,12 @@ or a nesting of more than 12 levels, there is no shape.
 `phrase` finds words in the same way and then looks for the end of the run, a vector at a time. The last run is remembered: what begins within it ends there too, so a text full
 of `a<` takes `a<[^>]*>` no longer than one search after the other. Not such a phrase: `[a-z]{2,}` or anything lazy as the run, or more than one byte after it. It is a function
 of its own (`noinline`), as it made `words` slower as a part of the one for the other shapes.
+
+`parts` looks for a key that every match has: the rarest single byte that is never missing, as the `:` of a time, or else the start of the first run. From there it goes back over the steps before it and on over those
+after it, character by character. If many keys turn out to be no match, a second place at a fixed distance is compared along with it, as long as that at least halves them; and where there is no key for a while, it is searched for alone. This is right without ever going back on a
+choice only because the planner (`plan_parts`) makes sure of it: what can come after a run or a group, or be there instead, has nothing in common with it, and seen from the key backwards the same is true of what comes before. A byte like the key may also be part of what comes before it; then
+a match with a later key can begin earlier, and is looked for (`look`). Runs without a limit that have the key in them have to be followed by nothing that must be there, so that the time stays proportional to the text. As there is hardly anything to prepare, `rx_next`
+uses this from the first match on. Groups inside of what is repeated, `\b`, `^` and `$` are not done.
 
 `\b` at the start or the end of a pattern mostly says nothing that is not so anyway: `\w+` ends where a word ends, and the first one found begins where a word begins. Then it is left out, and matters only
 where a search starts or stops within a word (`skip`, `tail`). Else it is looked at for each match that was found (`edges`), which is right only if there is no other way to match there; so not after a lazy

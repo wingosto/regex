@@ -257,8 +257,9 @@ size_t rx_cache_groups(const rx_cache *c);      /* of patterns, with a DFA each;
 #else
 #define RX_BATCH 0
 #endif
-/* The shapes, by example: \w+ \w{2,5}   [a-z_]\w* [A-Z][a-z]+   "[^"]*"   \d{4}-\d{2}   \w+=\w+   error|\bwarnings?\b   (?:id|name)=\w+ "a": "[^"]*" */
-enum { BATCH_NONE, BATCH_RUN, BATCH_WORD, BATCH_BETWEEN, BATCH_FIXED, BATCH_PAIR, BATCH_WORDS, BATCH_PHRASE, BATCH_CHAIN, BATCH_COUNT };
+/* The shapes, by example: \w+ \w{2,5}   [a-z_]\w* [A-Z][a-z]+   "[^"]*"   \d{4}-\d{2}   \w+=\w+   error|\bwarnings?\b   (?:id|name)=\w+ "a": "[^"]*"
+ * \d+(?:\.\d+)? */
+enum { BATCH_NONE, BATCH_RUN, BATCH_WORD, BATCH_BETWEEN, BATCH_FIXED, BATCH_PAIR, BATCH_WORDS, BATCH_PHRASE, BATCH_CHAIN, BATCH_PARTS, BATCH_COUNT };
 /* What a set has that is not ASCII: nothing, all bytes, all characters, what \w has, or some ranges. */
 enum { HIGH_NONE, HIGH_BYTES, HIGH_CHARS, HIGH_WORD, HIGH_RANGES };
 /* BATCH_RUN: all runs, or those with a length (LONG). BATCH_WORD: a first byte and then a run: of a set that has all first ones (FIRST) or not (ANY),
@@ -339,6 +340,26 @@ typedef struct {
     uint8_t  all[16];                   /* all that can be in a match, of ASCII */
     rx_batch_step v[];
 } rx_batch_chain;
+/* BATCH_PARTS: a row of runs, where some in a row can also be missing, or come again and again: a group, as (?:\.\d+)? is. The next character always
+ * tells which way to go. Each match has the key: one certain byte, or the start of its first run that has to be there. From that the match goes back over
+ * the steps before it and on over the others. */
+enum { PART_STEPS = 40, PART_NEAR = 8 };
+enum { PART_RUN, PART_OPT, PART_STAR };       /* the last two: a group; its steps come right after it. One or more: once, and then PART_STAR */
+typedef struct {
+    rx_batch_step run;
+    uint8_t kind, inside, of;           /* inside: how many steps the group has. of: 0, or 1 + the group this is in */
+} rx_batch_part;
+typedef struct {
+    const uint8_t (*at)[2];             /* before which steps groups of the pattern begin and end; 0xFF: never there */
+    uint8_t  n, key;
+    bool     starts;                    /* the key is where a run starts, else `byte`, with `low` in it */
+    uint8_t  byte, low;
+    uint32_t look;                      /* that byte can also be before the key: a match that has it further on, but begins earlier, ends within so many bytes of this one's start */
+    int8_t   off;                       /* so far from the key is one of `second`, or a byte that is not ASCII, if that can be; 0: nothing is known */
+    bool     high, via;                 /* second has members that are not ASCII; and so do the steps between */
+    uint8_t  second[16], lead[16];      /* lead: what members of the run that are not ASCII begin with, see rx_batch.lead */
+    rx_batch_part v[];
+} rx_batch_parts;
 typedef struct { uint8_t from; int8_t off; } rx_batch_place;    /* relative to where a match starts, ends, or its first run does */
 typedef struct rx_batch_ {
     uint8_t  kind, high;
@@ -353,6 +374,7 @@ typedef struct rx_batch_ {
     const rx_batch_shifts *shifts;
     const rx_batch_words *words;        /* BATCH_CHAIN: the first ones */
     const rx_batch_chain *chain;
+    const rx_batch_parts *parts;
     uint8_t  set[BATCH_SETS][16];       /* the ASCII part, see rx_run_exits */
     uint8_t  lead[16];                  /* what those that are not ASCII begin with; not for HIGH_BYTES */
     const rx_range *ranges;             /* HIGH_RANGES */

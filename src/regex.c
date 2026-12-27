@@ -51,7 +51,7 @@ struct rx_cache {
     size_t   pause;                     /* what rest was last set to */
 };
 
-static const char *const batches[BATCH_COUNT] = {"none", "run", "word", "between", "fixed", "pair", "words", "phrase", "chain"};
+static const char *const batches[BATCH_COUNT] = {"none", "run", "word", "between", "fixed", "pair", "words", "phrase", "chain", "parts"};
 static const char *const strategies[] = {"core", "literal", "reverse anchored", "reverse suffix", "reverse inner"};
 
 enum { GROUP_MIN = 3, FEW_PATTERNS = 128, FEW_GROUPS = 8, FIRST_GROUPS = 16, MAX_GROUPS = 64,      /* measured, but for the maximum: that is for memory */
@@ -1036,6 +1036,11 @@ static inline __attribute__((always_inline)) void hand_out(rx_ahead *a, rx_iter 
     if (groups) for (size_t g = 0; g < n; g++) groups[g] = a->g[i * a->spans + g];
     it->in.start = it->last_end = a->at = m->end;
 }
+/* One match. BATCH_PARTS has next to nothing to prepare, so even for one it is faster than the engines. */
+static bool only_next(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m, rx_span *groups, size_t n)
+{
+    return re->batch.kind == BATCH_PARTS ? rx_next_batch(re, c, it, m, 1, groups, n) != 0 : advance(re, c, it, m, groups, n);
+}
 static __attribute__((noinline)) bool look_ahead(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m, rx_span *groups, size_t n)
 {
     rx_ahead *const a = &c->ahead;
@@ -1046,9 +1051,9 @@ static __attribute__((noinline)) bool look_ahead(const rx_regex *re, rx_cache *c
     if (it->ahead < OWN_TAGS || a->i < a->n || !is_next(a, it)) {
         if (it->ahead >= OWN_TAGS) it->ahead = 0;               /* another iterator has been here, or something else was done with this one */
         if (!a->wait) a->wait = rx_ahead_after;
-        if (++it->ahead < a->wait) return advance(re, c, it, m, groups, n);
+        if (++it->ahead < a->wait) return only_next(re, c, it, m, groups, n);
         if (it->ahead == a->wait) {                             /* this shows how far apart they are */
-            if (!advance(re, c, it, m, groups, n)) return false;
+            if (!only_next(re, c, it, m, groups, n)) return false;
             a->cap = AHEAD_TEXT / (m->end - from);
             return true;
         }
@@ -1186,7 +1191,7 @@ size_t rx_reach(const rx_regex *re)
 {
     /* what a look-around looks at comes on top. For a run: the shortest there can be, and it is only a match if it is as long */
     if ((re->batch.after || re->batch.tail) && re->batch.kind != BATCH_FIXED && (re->batch.kind != BATCH_CHAIN || re->batch.chain->open)) return 0;     /* where a run is cut off there is no match at all */
-    if (re->batch.whole) return re->reach ? re->reach + 16 : 0;
+    if (re->batch.whole || re->batch.kind == BATCH_PARTS) return re->reach ? re->reach + 16 : 0;
     if (re->batch.kind == BATCH_RUN || re->batch.kind == BATCH_WORD) return 4 * (size_t)re->batch.min + 16;
     /* the search takes a run that ends where it may not look for one without its end, and could then find another word in the one before it */
     if (re->batch.kind == BATCH_PHRASE && re->batch.close != 0xFF && re->batch.words->nested) return 0;

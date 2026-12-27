@@ -638,6 +638,17 @@ static void add_step(uint8_t *set, uint8_t *high, const rx_batch_step *v)
     for (uint32_t i = 0; i < 16; i++) set[i] |= v->set[i];
     if (v->high) *high = HIGH_BYTES;
 }
+/* What the members that are not ASCII can begin with, for rx_batch.lead. */
+static void high_leads(const rx_batch_step *v, uint8_t *lead)
+{
+    const bool ranges = v->high == HIGH_RANGES;
+    for (uint32_t i = 0; v->high && i < (ranges ? v->nranges : 1); i++) {
+        uint8_t a[4] = {0xC2}, b[4] = {0xF4};
+        if (ranges && v->ranges[i].hi < 0x80) continue;
+        if (ranges) { rx_utf8_encode(v->ranges[i].lo < 0x80 ? 0x80 : v->ranges[i].lo, a); rx_utf8_encode(v->ranges[i].hi, b); }
+        for (uint32_t l = a[0]; l <= b[0]; l++) lead[l & 15] |= (uint8_t)(1u << ((l >> 4) - 12));
+    }
+}
 uint32_t rx_masks_after = 16;
 /* What of a chain can be done by masks: its first steps, as long as they are one word each, or runs of a fixed length or without a limit. NULL: less
  * than two. `sharp`, as it goes back from where they end. */
@@ -685,13 +696,7 @@ static const rx_batch_masks *plan_masks(rx_ctx *x, const rx_batch_step *v, uint3
         if (k.set[s].one || k.set[s].high == HIGH_NONE || k.set[s].high == HIGH_BYTES) continue;
         rx_batch *const more = rx_alloc(x, sizeof *more);
         *more = (rx_batch){.high = k.set[s].high, .ranges = k.set[s].ranges, .nranges = k.set[s].nranges};
-        const bool ranges = more->high == HIGH_RANGES;
-        for (uint32_t i = 0; i < (ranges ? more->nranges : 1); i++) {
-            uint8_t a[4] = {0xC2}, b[4] = {0xF4};
-            if (ranges && more->ranges[i].hi < 0x80) continue;
-            if (ranges) { rx_utf8_encode(more->ranges[i].lo < 0x80 ? 0x80 : more->ranges[i].lo, a); rx_utf8_encode(more->ranges[i].hi, b); }
-            for (uint32_t l = a[0]; l <= b[0]; l++) more->lead[l & 15] |= (uint8_t)(1u << ((l >> 4) - 12));
-        }
+        high_leads(&(rx_batch_step){.high = more->high, .ranges = more->ranges, .nranges = more->nranges}, more->lead);
         k.set[s].more = more;
     }
     k.worth = 1200 / (3u * k.nsets + 2u * k.nops);      /* measured: that is about what 64 bytes take, by masks */
@@ -826,6 +831,212 @@ static uint8_t plan_chain(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t 
     return BATCH_CHAIN;
 }
 
+/* Runs of which some can be missing or repeated, see rx_batch_parts: \d+(?:\.\d+)?   \d{1,2}:\d{2}(?::\d{2})?   \d{1,3}(?:,\d{3})+ */
+typedef struct { rx_batch_part v[PART_STEPS]; uint32_t n, ngroups; uint8_t (*at)[2]; } pieces;
+static bool one_char(const rx_hir *h) { return h->kind == RX_H_CLASS || (h->kind == RX_H_LIT && h->n == 1); }
+static bool add_run(pieces *t, const rx_hir *h, uint32_t min, uint32_t max, uint32_t in)
+{
+    row one = {0};
+    if (t->n == PART_STEPS || !add(&one, h, ONCE, true)) return false;
+    rx_batch_step *const v = &t->v[t->n].run;
+    memcpy(v->set, one.v[0].set, sizeof v->set);
+    v->high = one.v[0].high;
+    if (v->high == HIGH_RANGES) { v->ranges = h->u.ranges; v->nranges = h->n; }
+    v->min = min;
+    v->max = max;
+    t->v[t->n++].of = (uint8_t)in;
+    return true;
+}
+static bool gather(pieces *t, const rx_hir *h, uint32_t in)      /* in: 1 + the group it is part of */
+{
+    switch (h->kind) {
+    case RX_H_EMPTY: return true;
+    case RX_H_CLASS: return add_run(t, h, 1, 1, in);
+    case RX_H_LIT:
+        for (uint32_t i = 0; i < h->n; i++) {
+            rx_hir b = *h;
+            b.n = 1;
+            b.u.bytes = h->u.bytes + i;
+            if (!add_run(t, &b, 1, 1, in)) return false;
+        }
+        return true;
+    case RX_H_CAT:
+        for (uint32_t i = 0; i < h->n; i++) if (!gather(t, h->u.subs[i], in)) return false;
+        return true;
+    case RX_H_CAP: {
+        const uint32_t from = t->n;
+        if ((in && t->v[in - 1].kind != PART_OPT) || !gather(t, h->u.sub, in) || t->n == from) return false;       /* which time is it? */
+        if (h->min < t->ngroups) { t->at[h->min][0] = (uint8_t)from; t->at[h->min][1] = (uint8_t)t->n; }
+        return true;
+    }
+    case RX_H_REP: {
+        if (!h->max || (!h->greedy && h->min != h->max)) return false;
+        if (one_char(h->u.sub)) return add_run(t, h->u.sub, h->min, h->max == RX_INF ? 0 : h->max, in);
+        if (h->min) {                           /* some of them one after the other, and then * */
+            if (h->min > 8) return false;
+            for (uint32_t i = 0; i < h->min; i++) if (!gather(t, h->u.sub, in)) return false;
+            if (h->min == h->max) return true;
+        }
+        const uint32_t g = t->n;
+        if (in || g == PART_STEPS || (h->max != RX_INF && h->max != 1)) return false;
+        t->v[g].kind = h->max == 1 ? PART_OPT : PART_STAR;
+        t->n++;
+        if (!gather(t, h->u.sub, g + 1)) return false;
+        t->v[g].inside = (uint8_t)(t->n - g - 1);
+        for (uint32_t i = g + 1; i < t->n; i++) if (t->v[i].run.min) return true;
+        return false;                           /* it can be empty */
+    }
+    default: return false;
+    }
+}
+/* Whether a member of `a` can be the next character after step i, or the one before it; of a group: after or before all of it. */
+static bool meets_in(const rx_batch_part *v, uint32_t lo, uint32_t hi, const rx_batch_step *a, bool after, bool *sure)
+{
+    for (uint32_t k = lo; k < hi && !*sure; k++) {
+        const rx_batch_step *const b = &v[after ? k : hi - 1 - (k - lo)].run;
+        if (runs_overlap(a, b)) return true;
+        *sure = b->min != 0;                    /* what is further on does not come next */
+    }
+    return false;
+}
+static bool meets(const pieces *t, uint32_t i, const rx_batch_step *a, bool after)
+{
+    const rx_batch_part *const v = t->v;
+    bool sure = false;
+    uint32_t j = i;
+    if (v[i].of) {
+        const uint32_t g = v[i].of - 1u, lo = g + 1, hi = lo + v[g].inside;
+        if (after ? meets_in(v, i + 1, hi, a, true, &sure) : meets_in(v, lo, i, a, false, &sure)) return true;
+        if (sure) return false;
+        if (v[g].kind != PART_OPT && meets_in(v, lo, hi, a, after, &sure)) return true;
+        j = g;
+    }
+    for (;;) {
+        if (after) { j += 1u + v[j].inside; if (j >= t->n) return false; }
+        else { if (!j) return false; j--; if (v[j].of) j = v[j].of - 1u; }
+        sure = false;
+        if (v[j].kind == PART_RUN ? meets_in(v, j, j + 1, a, after, &sure) : meets_in(v, j + 1, j + 1 + v[j].inside, a, after, &sure)) return true;
+        if (v[j].kind == PART_RUN && sure) return false;
+    }
+}
+/* Whether the character next to step i (`after` it or before) tells how often it comes. Else there may be more than one way to match. */
+static bool plain_choice(const pieces *t, uint32_t i, bool after)
+{
+    const rx_batch_part *const v = t->v;
+    if (v[i].kind == PART_RUN) return (v[i].run.max && v[i].run.min == v[i].run.max) || !meets(t, i, &v[i].run, after);
+    for (uint32_t k = 0; k < v[i].inside; k++) {
+        const rx_batch_step *const f = &v[after ? i + 1 + k : i + v[i].inside - k].run;
+        if (meets(t, i, f, after)) return false;
+        if (f->min) break;
+    }
+    return true;
+}
+/* Whether nothing has to come after step i, or after that group. */
+static bool may_end(const pieces *t, uint32_t i)
+{
+    if (t->v[i].of) {
+        const uint32_t g = t->v[i].of - 1u;
+        for (uint32_t k = i + 1; k <= g + t->v[g].inside; k++) if (t->v[k].run.min) return false;
+        i = g;
+    }
+    for (uint32_t j = i + 1u + t->v[i].inside; j < t->n; j += 1u + t->v[j].inside) if (t->v[j].kind == PART_RUN && t->v[j].run.min) return false;
+    return true;
+}
+/* Whether step k can be the key; *look: see there. Work must not grow faster than the text: what an attempt goes over again and again, as there are more
+ * keys in it, has to end in a match. */
+static bool can_be_key(const pieces *t, uint32_t k, bool starts, uint32_t *look)
+{
+    enum { LONG_RUN = 64 };
+    const rx_batch_part *const v = t->v;
+    const rx_batch_step *const key = &v[k].run;
+    uint32_t most = 0;
+    bool again = false;
+    for (uint32_t i = 0; i < k; i++) {
+        if (v[i].kind > PART_OPT || !plain_choice(t, i, false)) return false;
+        if (v[i].kind) continue;
+        again = again || runs_overlap(&v[i].run, key);
+        if (starts && !v[i].of && v[i].run.min) return false;
+        most = !v[i].run.max || v[i].run.max > LONG_RUN || most > 1024 ? UINT32_MAX / 2 : most + v[i].run.max * (v[i].run.high > HIGH_BYTES ? 4 : 1);
+    }
+    if (again && (starts || most > 256)) return false;
+    *look = again ? most : 0;
+    for (uint32_t i = k + 1; i < t->n; i++) {
+        if (v[i].kind == PART_RUN) { if ((!v[i].run.max || v[i].run.max > LONG_RUN) && runs_overlap(&v[i].run, key) && !may_end(t, i)) return false; }
+        else if (v[i].kind != PART_OPT) for (uint32_t j = i + 1; j <= i + v[i].inside; j++) if (runs_overlap(&v[j].run, key) && !may_end(t, i)) return false;
+    }
+    return true;
+}
+/* The byte that is all there is to a step, which *low can be in too; 0xFF: there is more. */
+static uint8_t byte_of(const rx_batch_step *v, uint8_t *low)
+{
+    uint8_t b[2] = {0xFF, 0xFF};
+    uint32_t n = 0;
+    *low = 0;
+    if (v->high) return 0xFF;
+    for (uint32_t i = 0; i < 0x80; i++) if (set_has(v->set, i)) { if (n == 2) return 0xFF; b[n++] = (uint8_t)i; }
+    if (n == 2) { *low = 0x20; return (b[0] | 0x20) == b[1] && ascii_word(b[1]) && b[1] >= 'a' ? b[1] : 0xFF; }
+    return b[0];
+}
+static uint32_t common(const rx_batch_step *v)          /* how common its most common member is */
+{
+    uint32_t r = v->high > HIGH_BYTES || v->high == HIGH_NONE ? 0 : 255;
+    for (uint32_t i = 0; i < 0x80; i++) if (set_has(v->set, i) && rx_byte_rank((uint8_t)i) > r) r = rx_byte_rank((uint8_t)i);
+    return r;
+}
+static uint8_t plan_parts(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t (*at)[2], bool rare, rx_batch *q)
+{
+    pieces *const t = rx_alloc(x, sizeof *t);
+    uint32_t key = PART_STEPS, look = 0, best = 256;
+    bool starts = false;
+    memset(t, 0, sizeof *t);
+    t->ngroups = ngroups;
+    t->at = at;
+    if (rare || !gather(t, h, 0)) return BATCH_NONE;
+    const rx_batch_part *const v = t->v;
+    for (uint32_t i = 0; i < t->n; i++) if (!plain_choice(t, i, true)) return BATCH_NONE;
+    for (uint32_t i = 0; i < t->n; i++) {
+        uint8_t low;
+        uint32_t far;
+        const rx_batch_step *const s = &v[i].run;
+        if (v[i].kind || v[i].of || s->min != 1 || s->max != 1 || byte_of(s, &low) == 0xFF) continue;
+        const uint32_t r = common(s);
+        if (r < best && can_be_key(t, i, false, &far)) { best = r; key = i; look = far; }
+    }
+    for (uint32_t i = 0; i < t->n && key == PART_STEPS; i++) {
+        if (v[i].kind || v[i].of || !v[i].run.min) continue;
+        if (v[i].run.max || v[i].run.high == HIGH_BYTES || v[i].run.high == HIGH_CHARS || !can_be_key(t, i, true, &look)) return BATCH_NONE;
+        key = i;
+        starts = true;
+    }
+    if (key == PART_STEPS) return BATCH_NONE;
+    rx_batch_parts *const p = rx_alloc(x, sizeof *p + t->n * sizeof *v);
+    uint8_t (*const places)[2] = rx_alloc(x, (ngroups + (size_t)1) * sizeof *places);
+    *p = (rx_batch_parts){.at = (const uint8_t (*)[2])places, .n = (uint8_t)t->n, .key = (uint8_t)key, .starts = starts, .look = look};
+    memcpy(places, at, (ngroups + (size_t)1) * sizeof *places);
+    memcpy(p->v, v, t->n * sizeof *v);
+    if (starts) high_leads(&v[key].run, p->lead);
+    else p->byte = byte_of(&v[key].run, &p->low);
+    /* the most telling place at a fixed distance from the key */
+    best = 230;
+    for (int dir = 1; dir >= -1 && !starts; dir -= 2) {
+        int off = 0;
+        bool via = false;
+        for (uint32_t j = key; dir > 0 ? j + 1 < t->n : j > 0;) {
+            j += (uint32_t)dir;
+            const rx_batch_step *const s = &v[j].run;
+            if (v[j].kind || v[j].of || !s->min) break;
+            for (uint32_t k = 0; k < s->min && off < PART_NEAR && off > -PART_NEAR; k++) {
+                off += dir;
+                if (common(s) < best) { best = common(s); p->off = (int8_t)off; p->high = s->high; p->via = via; memcpy(p->second, s->set, sizeof p->second); }
+                via = via || s->high;
+            }
+            if (s->min != s->max || off == PART_NEAR || off == -PART_NEAR) break;
+        }
+    }
+    q->parts = p;
+    return BATCH_PARTS;
+}
+
 /* All that planning needs, and where it writes. */
 typedef struct { rx_ctx *x; uint32_t ngroups; uint8_t (*at)[2]; bool rare, fast; rx_batch *q; rx_batch_place *place; } plan;
 static void again(const plan *p)
@@ -840,6 +1051,7 @@ static uint8_t try_row(const plan *p, const rx_hir *h)
     return lay_out(&t, h) ? shape_of(p->x, &t, p->q, p->place, p->rare) : BATCH_NONE;
 }
 static uint8_t try_phrase(const plan *p, const rx_hir *h) { again(p); return plan_phrase(p->x, h, p->ngroups, p->at, p->q, p->place); }
+static uint8_t try_parts(const plan *p, const rx_hir *h) { again(p); return plan_parts(p->x, h, p->ngroups, p->at, p->rare, p->q); }
 static uint8_t try_chain(const plan *p, const rx_hir *h) { again(p); return plan_chain(p->x, h, p->ngroups, p->at, p->fast, p->q); }
 
 /* ---- \b ------------------------------------------------------------------------------------- */
@@ -1023,7 +1235,7 @@ void rx_batch_plan(rx_ctx *x, const rx_hir *h, uint32_t ngroups, bool rare, bool
     if ((q->words = plan_words(x, h, ngroups, t.at, false))) {
         kind = BATCH_WORDS;
         place[1] = (rx_batch_place){FROM_END, 0};
-    } else if (!(kind = try_row(&p, h)) && !(kind = try_phrase(&p, h)) && !(kind = try_chain(&p, h)) && !(kind = plan_bounded(&p, h))) kind = plan_slide(&p, h);
+    } else if (!(kind = try_row(&p, h)) && !(kind = try_phrase(&p, h)) && !(kind = try_chain(&p, h)) && !(kind = plan_bounded(&p, h)) && !(kind = plan_slide(&p, h))) kind = try_parts(&p, h);
     if (!kind) { *q = (rx_batch){0}; return; }
     if (copy) {                                 /* the HIR is not ours to keep */
         if (q->nranges) q->ranges = own_ranges(x, q->ranges, q->nranges);
@@ -1031,10 +1243,14 @@ void rx_batch_plan(rx_ctx *x, const rx_hir *h, uint32_t ngroups, bool rare, bool
             rx_batch_step *const v = (rx_batch_step *)(uintptr_t)&q->chain->v[i];
             if (v->nranges) v->ranges = own_ranges(x, v->ranges, v->nranges);
         }
+        for (uint32_t i = 0; kind == BATCH_PARTS && i < q->parts->n; i++) {
+            rx_batch_step *const v = (rx_batch_step *)(uintptr_t)&q->parts->v[i].run;
+            if (v->nranges) v->ranges = own_ranges(x, v->ranges, v->nranges);
+        }
     }
     q->ngroups = ngroups;
     q->kind = kind;
-    if (kind == BATCH_CHAIN) return;            /* it has its own places */
+    if (kind == BATCH_CHAIN || kind == BATCH_PARTS) return;        /* they have their own places */
     rx_batch_place (*const groups)[2] = rx_alloc(x, (ngroups + (size_t)1) * sizeof *groups);
     for (uint32_t g = 1; g < ngroups; g++) for (uint32_t e = 0; e < 2; e++) groups[g][e] = t.at[g][e] == NOWHERE ? (rx_batch_place){FROM_NOWHERE, 0} : place[t.at[g][e]];
     q->groups = (const rx_batch_place (*)[2])groups;
@@ -1324,6 +1540,13 @@ static size_t by_length(const rx_batch *restrict q, const uint8_t *restrict hay,
     return n;
 }
 
+static __attribute__((noinline)) size_t parts_search(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n)
+{
+#if RX_WITH_AVX2
+    if (rx_avx2()) return parts_32(q, in->hay, in->start, in->end, m, cap, groups, n);
+#endif
+    return parts_16(q, in->hay, in->start, in->end, m, cap, groups, n);
+}
 static size_t masked(const rx_batch *q, const rx_input *in, size_t at, rx_match *m, size_t k, size_t cap, rx_span *groups, size_t n, size_t *unsure)
 {
 #if RX_WITH_AVX2
@@ -1380,6 +1603,8 @@ size_t rx_batch_search(const rx_batch *q, const rx_input *in, rx_match *m, size_
             in = &later;
         }
     }
+    *unsure = RX_NONE;
+    if (q->kind == BATCH_PARTS) return parts_search(q, in, m, cap, groups, n);
     if (q->kind == BATCH_CHAIN) return chain_search(q, in, m, cap, groups, n, unsure, masks);
     enum { MIDS = 256, RAW = 128 };
     size_t mids[MIDS], k = 0;
