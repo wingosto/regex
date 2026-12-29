@@ -1049,7 +1049,9 @@ static void batches(void)
         {"fixed", "\\w\\s\\w", P}, {"fixed", "[a-z].[a-z]", 0}, {"fixed", "\\d[a-z\xC3\xA9][\xD0\xB0-\xD1\x8F ]", P}, {"chain", "\"[^x]*\"", 0}, {"word", "[A-Z][a-z]*", 0}, {"chain", "[a-z]+ [a-z]+?", 0}, {"none", "[a-z]+a[a-z]+", 0}, {"chain", "[a-z]+ \\w+", P}, {"chain", "\\w+=(?-u:\\w)+", P}, {"none", "[a-z]+|-", 0}, {"fixed", "\\w\\d", P}, {"words", "[ab]", 0}, {"words", "[ab][bc][cd][de]", 0}, {"none", "([a-z]()[<>]){2}?", 0}, {"fixed", "\\d-([a-z])", P}, {"fixed", "[a-z][0-9]([xyz])", 0},
         {"none", "^[a-z]+", 0}, {"words", "[ab][bc][cd][de][ef]", 0}, {"chain", "[ab][bc][cd][de][ef][fg][gh]", 0}, {"run", "[a-c]{33}", 0}, {"none", "\xC3\xA9+", 0}, {"between", "\"\\w*\"", P}, {"none", "\\w\\w*", P}, {"fixed", "a.c", 0}, {"fixed", "[\xD0\xB0-\xD1\x80" "a][\xD0\x80-\xD3\xBF]", 0}, {"none", "(?:ab)+", 0}, {"fixed", "[^\"]\"", 0}, {"none", "", 0}, {"fixed", "\\d\\S", P},
         {"parts", "(\\d+)(\\.\\d+)?", P}, {"parts", "-?\\d+(?:\\.(\\d+))?%?", P}, {"parts", "[0-9]{1,2}:([0-9]{2})(?::([0-9]{2}))?", 0}, {"parts", "\\d{1,2}:(\\d{2})(?::(\\d{2}))?", P}, {"parts", "([0-9]{1,3})(?:,[0-9]{3})+", 0}, {"parts", "(\\+[0-9]{1,2} )?\\(?([0-9]{3})\\)?[ -]?([0-9]{3})-([0-9]{4})", 0},
-        {"parts", "v?([0-9]+)\\.([0-9]+)(\\.[0-9]+)?", 0}, {"parts", "[a-z]+(?:-[a-z]+)*", 0}, {"none", "[a-z]+(?:-[a-z]+)*?", 0}, {"none", "[a-z]+(?:-([a-z]+))*", 0}, {"none", "[a-z]+(?:[a-c]-)?", 0}, {"none", "(?:-[0-9-]+x)?[0-9]+", 0}, {"chain", "=[a-z=]*!(?:x)?", 0}, {"none", "x(?:a{2}b[ab]?)*c", 0}, {"none", "(?:[a-c][0-9]{1,2} )?[0-9]+", 0}, {"parts", "(x[a-]{3})?a-", 0}, {"none", "(?:-[0-9]+)?", 0}, {"none", "[0-9]?[0-9]\\.(?:[0-9]{2})?", 0}};
+        {"parts", "v?([0-9]+)\\.([0-9]+)(\\.[0-9]+)?", 0}, {"parts", "[a-z]+(?:-[a-z]+)*", 0}, {"none", "[a-z]+(?:-[a-z]+)*?", 0}, {"none", "[a-z]+(?:-([a-z]+))*", 0}, {"none", "[a-z]+(?:[a-c]-)?", 0}, {"none", "(?:-[0-9-]+x)?[0-9]+", 0}, {"chain", "=[a-z=]*!(?:x)?", 0}, {"none", "x(?:a{2}b[ab]?)*c", 0}, {"none", "(?:[a-c][0-9]{1,2} )?[0-9]+", 0}, {"parts", "(x[a-]{3})?a-", 0}, {"none", "(?:-[0-9]+)?", 0}, {"none", "[0-9]?[0-9]\\.(?:[0-9]{2})?", 0},
+        {"lines", "(?m)^[a-z]+", 0}, {"lines", "(?m)^(\\S+)", P}, {"lines", "(?m)^([a-z]+) ([a-z]+)(-[0-9]+)?$", 0}, {"lines", "(?m)\\s+$", P}, {"lines", "(?m)([ab]+)$", 0}, {"lines", "(?m)[ab]{2,3}$", 0}, {"lines", "(?m)^\\s*-\\s*(\\w+)", P}, {"lines", "(?m)^(\\s*)([-])", P}, {"lines", "(?m)^(?:(ab) )?[a-z]+ (-?)([a-z]+)", 0},
+        {"lines", "(?m)^.*abc.*$", 0}, {"lines", "(?m)^.*(?:zebra|dead).*", 0}, {"lines", ".*abc.*", 0}, {"lines", ".*abc.*(?m:$)", 0}, {"lines", "(?m-u)^.*abc.*$", 0}, {"lines", "(?m)^([^a]+)a([^-]*)-", 0}, {"none", "(?m)^[a-z]*", 0}, {"none", "(?m)^\\s*\\w+", P}, {"none", "(?mR)^[a-z]+", 0}, {"none", "(?m)^.*(abc).*$", 0}, {"none", "(?m)^[a-z]+a", 0}, {"none", "(?m)\\s{2,}$", P}, {"none", "(?m)^[a-z]+?", 0}, {"none", "(?m)^[^1\\n]*(?:b1|aa)[^1\\n]*", 0}, {"lines", "(?m)^(a[^-]*-)?([ab])", 0}};
     static const char *const text[] = {"a", "b", "ab", "abc", "zebra", "q", " ", " ", "-", "=", ",", "\"", "\"", "'", "<", ">", "{", "}", "0", "7", "42", "2026-07-01", "2026-12-1234-56-78", "Az_9", "_", "\n", "\t", "deadbeef", "aabbaaccbbaaccbbaaccaabbaaccbbaaccbb",
         "\xC3\xA9", "\xD1\x81\xD0\xB5", "\xD9\xA3", "\xE6\x97\xA5", "\xE3\x80\x80", "\xE2\x80\x94", "\xF0\x9D\x92\x9C", "\xF0\x9F\x98\x80", "\xC3\x89", "\xEE\x80\x80", "\xED\x9F\xBF", "\xF4\x8F\xBF\xBF",      /* from here on not UTF-8: */
         "\xC3", "\xA9", "\xE6\x97", "\xF0\x9D\x92", "\xED\xA0\x80", "\xFF", "\xC0\x80", "\xC1\xA1", "\xE0\x81\xA1", "\xE0\x9F\xBF", "\xF0\x8F\xBF\xBF", "\xF4\x90\x80\x80", "\xF5\x80\x80\x80", "\xE6\x97\xA5\xA5"};
@@ -1166,7 +1168,9 @@ static void found_by_chance(void)
     static const struct { const char *p, *text; } v[] = {{"(?:ab|a)[a-z]*[a-z]+ \\.", "ab ."}, {"(?:ab|a)b*[^.]+\\. ", "ab. "}, {"(?:ab|a|abc)[a-z]*[^ ]+ \\.", "abc . ab . a ."}, {"(ab|a)([a-z]*)([a-z]+) \\.", "xab . ab abc . ab ."},
         /* and one that begins where the match before ended within a character */
         {"[\\x{e9}a]+(b)(?-u:[^b]){1,3}", "abca\xC3\xA9" "b  \xC3\xA9" "ab a\xC3\xA9\xC3\xA9" "ab"},
-        {"(x[a-]{3})?a-", "xa-aa-  xa-a- a-xa-aa- "}, {"(?:[a-c]([0-9]{1,2}) )?[0-9]+", "a12 345 6 b7 c8 9 "}, {"x(?:a{2}b[ab]?)*c", "xaabaabc xaabbaabac xc "}};
+        {"(x[a-]{3})?a-", "xa-aa-  xa-a- a-xa-aa- "}, {"(?:[a-c]([0-9]{1,2}) )?[0-9]+", "a12 345 6 b7 c8 9 "}, {"x(?:a{2}b[ab]?)*c", "xaabaabc xaabbaabac xc "},
+        /* lines: a word that the runs cannot have all of, so that a later one is taken; and an optional part that is longer than an attempt may be */
+        {"(?m)^[^1\\n]*(?:b1|aa)[^1\\n]*", "aab1 aa\nb1aab1\n"}, {"(?m)^(a[^-]*-)?([ab])", "a                                                        -b-\nb\nab\n"}};
     for (size_t i = 0; i < sizeof v / sizeof *v; i++) {
         rx_regex *re = make(v[i].p, RX_BYTES), *vm = make(v[i].p, RX_BYTES | RX_PIKE_ONLY);
         for (int k = 0; k < 40; k++) {              /* over and over, as masks are only used after a block */
@@ -1174,7 +1178,14 @@ static void found_by_chance(void)
             size_t len = 0;
             const size_t one = strlen(v[i].text);
             for (int n = k < 20 ? 1 : 30; n--; len += one) memcpy(text + len, v[i].text, one);
+#if RX_BATCH
+            const uint32_t line = rx_long_line;
+            if (k & 1) rx_long_line = 30;
+#endif
             CHECK(same_in_batches(re, vm, text, len, 1 + rnd(20), k & 2));
+#if RX_BATCH
+            rx_long_line = line;
+#endif
         }
         rx_free(re); rx_free(vm);
     }
@@ -1790,6 +1801,187 @@ static void random_parts(void)
 #endif
     CHECK(!wrong);
     CHECK(!RX_BATCH || taken > (size_t)patterns / 50);
+}
+/* Lines without a match for long, and then one: the search goes to a byte that a match needs, but not past where one can begin. */
+static void line_jumps(void)
+{
+    static const struct { const char *p, *idle, *then; int run; } v[] = {
+        {"(?m)^(?:[^-]{2})?b", "yyy\n", "y\nb\n", 0}, {"(?m)^(([^-])?)(ab)", "yyy\n", "\nab\n", 0}, {"(?m)^(?:[^-]{2})?b", "yyyyy", "\ny\nb\n", 0},     /* it begins a line before the one that the byte is in */
+        {"(?m)^[w-z]+b", "ccc\n", "b\n", 700}, {"(?m)^[w-z]+b$", "c", "b", 700}, {"(?m)^[w-z]+b", "zy\n", "b\n", 700},          /* the byte is far, in the line that begins here */
+        {"(?m)[!;]+$", "yyy\n", ";\n", 0}, {"(?m)[!;]+$", "y", ";", 0}, {"(?m)^[a-c][^\"]*\"", "yyy\n", "a\n\n\"\n", 0}};
+    size_t wrong = 0;
+    static char hay[8000];
+#if RX_BATCH
+    const uint32_t idle = rx_lines_idle;
+#endif
+    for (size_t i = 0; i < sizeof v / sizeof *v; i++) {
+        rx_regex *const re = make(v[i].p, 0), *const vm = make(v[i].p, RX_PIKE_ONLY);
+        for (size_t n = 0; n < 160; n++) for (int k = 0; k < 2; k++) {
+            const size_t u = strlen(v[i].idle), z = strlen(v[i].then);
+            size_t len = 0;
+            for (size_t j = 0; j < (k ? 1024 / u : 0) + n; j++, len += u) memcpy(hay + len, v[i].idle, u);
+            memset(hay + len, 'z', (size_t)v[i].run);
+            len += (size_t)v[i].run;
+            memcpy(hay + len, v[i].then, z);
+            len += z;
+#if RX_BATCH
+            rx_lines_idle = n & 1 ? idle : 1;
+#endif
+            wrong += !same_in_batches(re, vm, hay, len, 1 + rnd(4), k & 1);
+        }
+        if (wrong) { printf("%s: %zu wrong after a jump\n", v[i].p, wrong); CHECK(!wrong); wrong = 0; }
+        rx_free(re); rx_free(vm);
+    }
+#if RX_BATCH
+    rx_lines_idle = idle;
+#endif
+    CHECK(!wrong);
+}
+/* The lazy DFA stops skipping in states where that does not pay, as in many short texts, and tries again in long ones. Neither may change what is found,
+ * also if the cache is cleared in between. */
+static void skipping_again(void)
+{
+    static const char *const pats[] = {"[^.!? \\n][^.!?]*[.!?]", "\"([a-z]+)\":[ \\n]*(?:\"[^\"]*\"|[^,}\\]]+)", "(?:a|b[^z]*c)[^.]*\\.", "<[^>]*>|x[^y]*y"};
+    static const char *const text[] = {"a.", "b c.", "\"k\": \"v\",", "\"k\": 12}", "<a>", "x y", "!", "zzz", ". ", "bc", "\n"};
+    static char hay[40000];
+    for (size_t p = 0; p < sizeof pats / sizeof *pats; p++) for (int small = 0; small < 2; small++) {
+        rx_regex *re = NULL, *const vm = make(pats[p], RX_PIKE_ONLY);
+        const rx_status e = rx_compile(pats[p], strlen(pats[p]), &(rx_options){.dfa_cache = small ? 9000 : 0}, &re, NULL);
+        CHECK(!e);
+        if (e) { rx_free(vm); continue; }
+        rx_cache *const c = rx_cache_new(re), *const cv = rx_cache_new(vm);
+        size_t wrong = 0;
+        for (int round = 0; round < 40; round++) {
+            for (int k = 0; k < 300; k++) {                 /* short ones: skipping loses */
+                size_t len = 0;
+                for (uint32_t i = 1 + rnd(12); i; i--) { const char *const b = text[rnd(11)]; memcpy(hay + len, b, strlen(b)); len += strlen(b); }
+                rx_match a, b;
+                const rx_input in = rx_input_of(hay, len);
+                const bool is = rx_find(re, c, &in, &a);
+                wrong += is != rx_find(vm, cv, &in, &b) || (is && (a.start != b.start || a.end != b.end));
+            }
+            size_t len = 0;                                 /* a long one, with long runs */
+            while (len < 6000) {
+                if (rnd(4)) { const char *const b = text[rnd(11)]; memcpy(hay + len, b, strlen(b)); len += strlen(b); }
+                else { const size_t n = rnd(900); memset(hay + len, "qa \xC3"[rnd(3)], n); len += n; }
+            }
+            rx_iter i = rx_iter_of(hay, len), j = i;
+            rx_match a, b;
+            for (bool more = true; more;) {
+                more = rx_next(re, c, &i, &a);
+                if (more != rx_next(vm, cv, &j, &b) || (more && (a.start != b.start || a.end != b.end))) { wrong++; break; }
+            }
+        }
+        CHECK(!wrong);
+        rx_cache_free(c); rx_cache_free(cv);
+        rx_free(re); rx_free(vm);
+    }
+}
+/* The same with ^ and $ of lines, and some that only such have. What attempts may look at is little, so that the engines often have to go on. */
+static void random_lines(void)
+{
+    static const char *const atom[] = {"a", "b", "-", " ", "1", "[a-c]", "[0-9]", "[ab]", "[^-]", "[^a ]", "[^\\n]", ".", "[bB]", "(?-u:[^:])", "[\\x{e9}a]", "[\\x{660}-\\x{669}1]", "ab", "\\n", "[ \\n]", "[a\\n]",
+#if RX_WITH_UNICODE_CASE
+        "(?i:k)", "(?i:b)",
+#endif
+#if RX_WITH_UNICODE_PERL
+        "\\d", "\\w", "\\s", "\\S",
+#endif
+        }, *const many[] = {"", "", "", "?", "+", "+", "+", "*", "*", "{2}", "{1,2}", "{0,2}", "{2,}"},
+        *const group[] = {"(?:%s)?", "(%s)?", "(?:%s)*", "(?:%s){2}", "(%s)", "(%s)", "((%s)?)", "(?:(%s)-)?", "(?:%s(-))?"},
+        *const whole[] = {".*ab.*", ".*ab.*", ".*(?:ab|1-).*", "(?-u:.*b-.*)", "[^\\n1]*-a[^\\n1]*", "(?i:.*ab.*)", "[ \\n]*-", "[ \\n]*-[ab]*", "([ \\n]+)([-])a?", "[^a]*a", "[ \\n]+", "([^a]+)", "[ab]{1,3}", "[^b]"};
+    static const char *const text[] = {"\n", "\n", "\n", "a", "b", "ab", "-", " ", "1", "11", "a-", "c", "K", "\n\n", " \n", "\n -a", "ab -1\n", "\r\n", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "          ",
+        "\xC3\xA9", "\xD9\xA1", "\xE2\x84\xAA", "\xE2\x80\x94", "\xC2\x85", "\xC3", "\xA9", "\xFF"};
+    enum { VALID = 25, ALL = sizeof text / sizeof *text };
+#ifdef RX_GUARD
+    const int patterns = 2500;
+#else
+    const int patterns = 10000;
+#endif
+    size_t wrong = 0, taken = 0;
+#if RX_BATCH && RX_WITH_AVX2
+    const int before = rx_avx2_known;
+#endif
+#if RX_BATCH
+    const uint32_t line = rx_long_line, idle = rx_lines_idle;
+#endif
+    for (int p = 0; p < patterns; p++) {
+        char pat[700] = "(?m)";
+        const uint32_t ends = rnd(8);                       /* mostly ^ */
+        if (ends) strcat(pat, "^");
+        if (!rnd(4)) strcat(pat, whole[rnd(sizeof whole / sizeof *whole)]);
+        else for (uint32_t k = 1 + rnd(4); k; k--) {
+            char some[200] = "";
+            for (uint32_t i = 1 + rnd(2); i; i--) { const char *const a = atom[rnd(sizeof atom / sizeof *atom)]; strcat(some, a); if (strcmp(a, "ab")) strcat(some, many[rnd(sizeof many / sizeof *many)]); }
+            if (rnd(3)) { strcat(pat, some); continue; }
+            const char *const g = group[rnd(sizeof group / sizeof *group)], *const at = strstr(g, "%s");
+            sprintf(pat + strlen(pat), "%.*s%s%s", (int)(at - g), g, some, at + 2);
+        }
+        if (!ends || ends < 3) strcat(pat, "$");
+        const uint32_t flags = rnd(2) ? RX_BYTES : 0;
+        rx_regex *re;
+        if (rx_compile(pat, strlen(pat), &(rx_options){.flags = RX_BYTES}, &re, NULL)) continue;
+        if (!strcmp(rx_describe(re).batch, "lines")) {
+            rx_regex *vm = make(pat, RX_BYTES | RX_PIKE_ONLY);
+            rx_cache *cv = rx_cache_new(vm);
+            rx_team *t = rx_team_new(re, 3);
+            size_t bad_here = 0;
+            for (int k = 0; k < 16; k++) {
+                char hay[4000];
+                size_t len = 0, pick[8];
+                const size_t want = rnd(k % 4 ? 200 : 1800);
+                const uint32_t kinds = flags && k % 3 ? ALL : VALID, few = 1 + rnd(8);
+                for (int j = 0; j < 8; j++) pick[j] = rnd(kinds);
+                if (k % 4 == 2) { len = 1000 + rnd(700); memset(hay, 'z', len); if (k & 4) for (size_t j = 20 + rnd(60); j < len; j += 20 + rnd(60)) hay[j] = '\n'; }
+                size_t gap = k % 4 == 1 ? rnd(200) : 0;     /* lines without anything, in the middle too */
+                for (const size_t to = len + want; len < to;) {
+                    const char *b = text[k % 4 == 1 ? rnd(kinds) : pick[rnd(few)]];
+                    memcpy(hay + len, b, strlen(b));
+                    len += strlen(b);
+                    if (gap && len > gap) { gap = 0; for (uint32_t j = 300 + rnd(1200); j--;) hay[len++] = rnd(30) ? 'z' : '\n'; }
+                }
+#if RX_BATCH && RX_WITH_AVX2
+                rx_avx2_known = k & 4 ? 1 : before;
+#endif
+#if RX_BATCH
+                rx_long_line = k % 5 < 3 ? line : 20 + rnd(200);
+                rx_lines_idle = k % 3 ? 1 : idle;
+#endif
+                bad_here += !same_in_batches(re, vm, hay, len, k % 5 ? 1 + rnd(300) : 1 + rnd(4), k & 1);
+                /* a part of the text, as what is around it matters */
+                const size_t from = rnd((uint32_t)len + 1), to = from + rnd((uint32_t)(len - from) + 1);
+                rx_cache *const c = rx_cache_new(re);
+                rx_iter it = rx_iter_of(hay, len);
+                it.in.start = from; it.in.end = to;
+                rx_iter slow = it;
+                rx_match m[3], s;
+                bool ok = true;
+                for (size_t got; ok && (got = rx_next_batch(re, c, &it, m, 3, NULL, 0)) != 0;) for (size_t j = 0; ok && j < got; j++) ok = rx_next(vm, cv, &slow, &s) && s.start == m[j].start && s.end == m[j].end;
+                bad_here += !(ok && !rx_next(vm, cv, &slow, &s));
+                rx_cache_free(c);
+                if (k % 8) continue;
+                rx_team_tune(t, 40 + rnd(500), rnd(700));
+                bad_here += !same_by_team(t, vm, cv, hay, len);
+            }
+            if (bad_here) printf("%s: %zu wrong\n", pat, bad_here);
+            wrong += bad_here;
+            taken++;
+            rx_team_free(t);
+            rx_cache_free(cv);
+            rx_free(vm);
+        }
+        rx_free(re);
+    }
+#if RX_BATCH && RX_WITH_AVX2
+    rx_avx2_known = before;
+#endif
+#if RX_BATCH
+    rx_long_line = line;
+    rx_lines_idle = idle;
+#endif
+    CHECK(!wrong);
+    CHECK(!RX_BATCH || taken > (size_t)patterns / 10);
+    if (getenv("RX_SEED")) printf("lines: %zu of %d\n", taken, patterns);
 }
 /* Patterns made of random parts: what is taken for a chain must have only one way to match. */
 static void random_chains(void)
@@ -2542,6 +2734,9 @@ int main(void)
     words_and("chain", CHAINS);
     random_chains();
     random_parts();
+    random_lines();
+    line_jumps();
+    skipping_again();
     long_starts();
     random_tails();
     made_tails();

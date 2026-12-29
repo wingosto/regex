@@ -258,8 +258,8 @@ size_t rx_cache_groups(const rx_cache *c);      /* of patterns, with a DFA each;
 #define RX_BATCH 0
 #endif
 /* The shapes, by example: \w+ \w{2,5}   [a-z_]\w* [A-Z][a-z]+   "[^"]*"   \d{4}-\d{2}   \w+=\w+   error|\bwarnings?\b   (?:id|name)=\w+ "a": "[^"]*"
- * \d+(?:\.\d+)? */
-enum { BATCH_NONE, BATCH_RUN, BATCH_WORD, BATCH_BETWEEN, BATCH_FIXED, BATCH_PAIR, BATCH_WORDS, BATCH_PHRASE, BATCH_CHAIN, BATCH_PARTS, BATCH_COUNT };
+ * \d+(?:\.\d+)?   (?m)^\S+ */
+enum { BATCH_NONE, BATCH_RUN, BATCH_WORD, BATCH_BETWEEN, BATCH_FIXED, BATCH_PAIR, BATCH_WORDS, BATCH_PHRASE, BATCH_CHAIN, BATCH_PARTS, BATCH_LINES, BATCH_COUNT };
 /* What a set has that is not ASCII: nothing, all bytes, all characters, what \w has, or some ranges. */
 enum { HIGH_NONE, HIGH_BYTES, HIGH_CHARS, HIGH_WORD, HIGH_RANGES };
 /* BATCH_RUN: all runs, or those with a length (LONG). BATCH_WORD: a first byte and then a run: of a set that has all first ones (FIRST) or not (ANY),
@@ -360,6 +360,24 @@ typedef struct {
     uint8_t  second[16], lead[16];      /* lead: what members of the run that are not ASCII begin with, see rx_batch.lead */
     rx_batch_part v[];
 } rx_batch_parts;
+/* BATCH_LINES: patterns with (?m)^ at the start, $ at the end or both. How they are searched for:
+ * LINES_FROM: from every line start on, at which one of `first` is, the steps of way[0], and if that is no match, way[1]: without an optional part that they begin with.
+ * LINES_KEY: ^\s*#: a run that can go over line ends, and then the byte `key`: from that back to the first line start, and on over the other steps.
+ * LINES_END: \s+$: from a line end back over the run.
+ * LINES_WORD: ^.*error.*$, also without ^ or $: from the word both ways. */
+enum { LINES_FROM, LINES_KEY, LINES_END, LINES_WORD };
+typedef struct {
+    uint8_t  mode, key, low;            /* key: with `low` in it */
+    bool     from, to;                  /* there is ^; there is $ */
+    bool     high;                      /* `first` has members that are not ASCII */
+    uint8_t  first[16];                 /* LINES_END: what the run has */
+    uint8_t  musts, must[3];            /* so many bytes, one of which every match has; 0: that is not known */
+    bool     over;                      /* before that there can be line ends */
+    uint32_t slack;                     /* a step that fails has looked at fewer bytes than this */
+    const rx_batch_parts *way[2];
+    const rx_batch_words *words;
+    rx_batch_step run;                  /* LINES_KEY, LINES_END, LINES_WORD */
+} rx_batch_lines;
 typedef struct { uint8_t from; int8_t off; } rx_batch_place;    /* relative to where a match starts, ends, or its first run does */
 typedef struct rx_batch_ {
     uint8_t  kind, high;
@@ -375,6 +393,7 @@ typedef struct rx_batch_ {
     const rx_batch_words *words;        /* BATCH_CHAIN: the first ones */
     const rx_batch_chain *chain;
     const rx_batch_parts *parts;
+    const rx_batch_lines *lines;
     uint8_t  set[BATCH_SETS][16];       /* the ASCII part, see rx_run_exits */
     uint8_t  lead[16];                  /* what those that are not ASCII begin with; not for HIGH_BYTES */
     const rx_range *ranges;             /* HIGH_RANGES */
@@ -389,16 +408,18 @@ typedef struct rx_batch_ {
 } rx_batch;
 #if RX_BATCH
 /* rare: every match has a word in it, or is one of a few: they are searched for faster than this can look at the text. fast: the engines
- * skip to where a match can begin. copy: h will not last. */
-void rx_batch_plan(rx_ctx *x, const rx_hir *h, uint32_t ngroups, bool rare, bool fast, bool copy, rx_batch *q);
+ * skip to where a match can begin. copy: h will not last. lf: lines end with \n. */
+void rx_batch_plan(rx_ctx *x, const rx_hir *h, uint32_t ngroups, bool rare, bool fast, bool copy, bool lf, rx_batch *q);
 /* For searches that are not anchored nor want the earliest. 0: no more matches; but if *unsure is not RX_NONE, there may be some, which this
- * cannot tell from *unsure on. Only BATCH_FIXED, BATCH_WORDS, BATCH_PHRASE and BATCH_CHAIN are ever unsure. No match of the first two is longer than BATCH_REACH.
- * BATCH_CHAIN also is where that would take longer than the engines do, and may then have found some before it. */
+ * cannot tell from *unsure on. Only BATCH_FIXED, BATCH_WORDS, BATCH_PHRASE, BATCH_CHAIN and BATCH_LINES are ever unsure. No match of the first two is longer than BATCH_REACH.
+ * BATCH_CHAIN and BATCH_LINES also are where that would take longer than the engines do, and may then have found some before it. */
 enum { BATCH_REACH = BATCH_ITEMS * 4 };
 /* masks: kept from one call to the next, 0 at first: whether BATCH_CHAIN is to go on by masks. It begins with that after so many attempts that are
  * close together, rx_masks_after; tests set that to 1, which means at once and always. */
 extern uint32_t rx_masks_after;
 extern uint32_t rx_ahead_after;     /* after how many matches rx_next begins to find more than one at a time; 1 in tests */
+extern uint32_t rx_long_line;       /* BATCH_LINES: attempts that look at more than that are left to the engines; less in tests */
+extern uint32_t rx_lines_idle;      /* BATCH_LINES: when it looks for a byte that every match has; 1 in tests */
 extern uint32_t rx_far_off;         /* how far away `other` has to be to go there; less in tests */
 size_t rx_batch_search(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n, size_t *unsure, uint8_t *masks);
 #endif

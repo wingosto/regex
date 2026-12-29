@@ -222,11 +222,12 @@ operations on those. `rx_describe(re).batch` (and the log) says which shape a pa
 | `phrase` | `error \w+`, `"name": "[^"]*"`, `id=(\d+)`, `error.*` | such words, `\b` before, then one class with `+` or `*`, greedy, then perhaps one ASCII byte that is not in it |
 | `chain` | `error (\w+) (\w+)`, `\w+@\w+\.com`, `"id": \d+, "name": "[^"]*"`, `(?:GET\|POST) +\S+ [0-9]{3}`, `error.*timeout`, `"name".*?"url"`, `[a-z_]\w*\s*\(`, `(\w+)\s*=\s*([^;]+);` | up to 16 parts, each at most 64 words or a run of one class with any limits; it may begin with several runs that have nothing in common, but has some word |
 | `parts` | `\d+(?:\.\d+)?`, `\d{1,2}:\d{2}(?::\d{2})?`, `\$\d+(?:\.\d{2})?`, `\d{1,3}(?:,\d{3})+` | up to 40 runs, of which some in a row can be missing (`?`) or repeated (`*`, `+`), if the next character always tells which way to go |
+| `lines` | `(?m)^\S+`, `(?m)^(\S+) \S+ "([^"]*)"`, `(?m)\s+$`, `(?m)^.*error.*$`, `.*error.*`, `(?m)^\s*#\s*\w+` | steps as in `parts` after `^`, with or without `$`; one run before `$`; whole lines with one of some words in them |
 | with `\b` | `\b\w+\b`, `\b[A-Z]\w*\b`, `\b\w{5,8}\b`, `\b(?:ERROR\|WARN)\b.*` | one of these, with `\b` around it in most cases (see below) |
 | `none` | everything else | one search after the other |
 
 Groups may be anywhere in these, but with `words` only around all of it, and in the words of a `phrase` only if there is one word. Sets have no shape. Longer patterns that begin with a literal have none
-either where the literal search is faster, and `parts` leaves all patterns with a rare literal to the engines. Where masks cannot tell, as in `fixed` at a member that is not ASCII, the engines look at that part of the text, and at more and more if
+either where the literal search is faster, and `parts` and most of `lines` leave all patterns with a rare literal to the engines. Where masks cannot tell, as in `fixed` at a member that is not ASCII, the engines look at that part of the text, and at more and more if
 it goes on like that.
 
 Limits are cheap: a run of at least n is what is left of a mask after shifting it n - 1 times and keeping what is in all; so short runs need no branch. Only if there are characters
@@ -256,7 +257,13 @@ of its own (`noinline`), as it made `words` slower as a part of the one for the 
 after it, character by character. If many keys turn out to be no match, a second place at a fixed distance is compared along with it, as long as that at least halves them; and where there is no key for a while, it is searched for alone. This is right without ever going back on a
 choice only because the planner (`plan_parts`) makes sure of it: what can come after a run or a group, or be there instead, has nothing in common with it, and seen from the key backwards the same is true of what comes before. A byte like the key may also be part of what comes before it; then
 a match with a later key can begin earlier, and is looked for (`look`). Runs without a limit that have the key in them have to be followed by nothing that must be there, so that the time stays proportional to the text. As there is hardly anything to prepare, `rx_next`
-uses this from the first match on. Groups inside of what is repeated, `\b`, `^` and `$` are not done.
+uses this from the first match on, and `lines` too. Groups inside of what is repeated and `\b` are not done.
+
+`lines` starts from what lines have: a line end, and next to it a byte that a match can begin or end with, which one comparison of two neighbouring vectors tells. From there it follows the same steps as `parts`, so the planner
+(`plan_lines`) has to make sure of the same; `$` counts as a step that only a line end can match. If the pattern begins with an optional part, as `^(?:static )?\w+`, for which the next character does not tell whether it is there, both ways are tried in order.
+`^\s*#` can begin many lines before the `#`, so that is what is looked for, and the first line start before it. `.*error.*` is looked for by the word. Where nothing matches for a while, the rarest byte that every match has is searched for,
+and the lines without it are passed over (`next_line_with`). A step such as `[^"]*` can go on over many lines, and fail, again from every one of them. So attempts look at no more than 64 KB, and if too much of that is for nothing the engines take over for a while, which keeps the
+time proportional to the text. Only `\n` counts as a line end here: with `(?R)` or another line terminator there is no shape.
 
 `\b` at the start or the end of a pattern mostly says nothing that is not so anyway: `\w+` ends where a word ends, and the first one found begins where a word begins. Then it is left out, and matters only
 where a search starts or stops within a word (`skip`, `tail`). Else it is looked at for each match that was found (`edges`), which is right only if there is no other way to match there; so not after a lazy

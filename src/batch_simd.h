@@ -1159,18 +1159,21 @@ static ALWAYS size_t NAME(part_end)(const rx_batch_step *restrict v, const uint8
     }
     return n < v->min ? RX_NONE : at;
 }
-/* The steps from i on, at `at`: where the match ends, or RX_NONE. begin: where each step does, and at last that end; NULL: not wanted. */
-static ALWAYS size_t NAME(parts_on)(const rx_batch_parts *restrict p, uint32_t i, const uint8_t *restrict hay, size_t at, size_t end, size_t *restrict begin)
+/* The steps from i on, at `at`: where the match ends, or RX_NONE. begin: where each step does, and at last that end; far: the last place at which
+ * a step was tried. Either can be NULL: not wanted. */
+static ALWAYS size_t NAME(parts_on)(const rx_batch_parts *restrict p, uint32_t i, const uint8_t *restrict hay, size_t at, size_t end, size_t *restrict begin, size_t *restrict far)
 {
     for (; i < p->n; i++) {
         const rx_batch_part *const v = &p->v[i];
         if (begin) begin[i] = at;
+        if (far && at > *far) *far = at;
         if (v->kind == PART_RUN) { if ((at = NAME(part_end)(&v->run, hay, at, end)) == RX_NONE) return RX_NONE; continue; }
         const uint32_t in = v->inside;
         for (;;) {
             size_t e = at;
             for (uint32_t k = 1; k <= in; k++) {
                 if (begin) begin[i + k] = e;
+                if (far && e > *far) *far = e;
                 if ((e = NAME(part_end)(&v[k].run, hay, e, end)) == RX_NONE) break;
             }
             if (e == RX_NONE) {
@@ -1287,7 +1290,7 @@ static ALWAYS size_t NAME(parts_by)(const rx_batch *restrict q, const uint8_t *r
             if (!e) at += 64;
             if (k < last) continue;
         }
-        size_t z = NAME(parts_on)(p, p->key, hay, k, end, NULL), s = z == RX_NONE ? RX_NONE : NAME(parts_back)(p, hay, k, last);
+        size_t z = NAME(parts_on)(p, p->key, hay, k, end, NULL, NULL), s = z == RX_NONE ? RX_NONE : NAME(parts_back)(p, hay, k, last);
         if (s == RX_NONE) {
             if (++fails < FAILS) continue;
             const size_t apart = k - since;
@@ -1304,18 +1307,14 @@ static ALWAYS size_t NAME(parts_by)(const rx_batch *restrict q, const uint8_t *r
                 if (!in) { i += 15; continue; }
                 i += (size_t)__builtin_ctz(in);
             } else if ((hay[i] | p->low) != p->byte) continue;
-            const size_t s2 = NAME(parts_back)(p, hay, i, last), z2 = s2 < s ? NAME(parts_on)(p, p->key, hay, i, end, NULL) : RX_NONE;
+            const size_t s2 = NAME(parts_back)(p, hay, i, last), z2 = s2 < s ? NAME(parts_on)(p, p->key, hay, i, end, NULL, NULL) : RX_NONE;
             if (z2 != RX_NONE) { s = s2; z = z2; }
         }
         if (groups) {
             size_t begin[PART_STEPS + 1];
             rx_span *const g = groups + n * ngroups;
-            NAME(parts_on)(p, 0, hay, s, end, begin);
-            if (ngroups) g[0] = (rx_span){s, z};
-            for (size_t i = 1; i < ngroups; i++) {
-                const bool is = i < q->ngroups && p->at[i][0] != NOWHERE && begin[p->at[i][0]] != RX_NONE;
-                g[i] = is ? (rx_span){begin[p->at[i][0]], begin[p->at[i][1]]} : (rx_span){RX_NONE, RX_NONE};
-            }
+            NAME(parts_on)(p, 0, hay, s, end, begin, NULL);
+            part_groups(p, q->ngroups, begin, s, z, g, ngroups);
         }
         m[n++] = (rx_match){s, z, 0};
         last = z;
@@ -1327,6 +1326,179 @@ static ALWAYS size_t NAME(parts_by)(const rx_batch *restrict q, const uint8_t *r
 static __attribute__((noinline)) size_t NAME(parts)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, rx_match *restrict m, size_t cap, rx_span *restrict groups, size_t ngroups)
 {
     return q->parts->starts ? NAME(parts_by)(q, hay, at, end, m, cap, groups, ngroups, true) : NAME(parts_by)(q, hay, at, end, m, cap, groups, ngroups, false);
+}
+
+/* ---- BATCH_LINES ---------------------------------------------------------------------------- */
+
+/* Whether the key can be at i; and the same for all bytes from q on, by the top bit of each. */
+static ALWAYS bool NAME(line_key)(const rx_batch_lines *restrict p, const uint8_t *restrict hay, size_t i, int mode)
+{
+    if (mode == LINES_KEY) return (hay[i] | p->low) == p->key;
+    if (mode == LINES_END) return hay[i] == '\n' && i && (hay[i - 1] < 0x80 ? set_has(p->first, hay[i - 1]) : p->high);
+    return (!i || hay[i - 1] == '\n') && (hay[i] < 0x80 ? set_has(p->first, hay[i]) : p->high);
+}
+static ALWAYS V NAME(line_keys)(const rx_batch_lines *restrict p, const uint8_t *restrict q, int mode)
+{
+    static const uint8_t bit[16] = {1, 2, 4, 8, 16, 32, 64, 128};
+    if (mode == LINES_KEY) return EQ(OR(LOAD(q), SET1(p->low)), SET1(p->key));
+    const V a = LOAD(q - 1), b = LOAD(q), end = mode == LINES_END ? b : a, by = mode == LINES_END ? a : b;
+    const V out = NAME(outside)(by, HALVES(p->first), HALVES(bit), SET1(p->high ? 0x80 : 0));
+    return AND(EQ(end, SET1('\n')), EQ(out, SET1(0)));
+}
+/* The next places from *at on that can be the key, as bits from there; 0: there are none. */
+static ALWAYS uint64_t NAME(next_lines)(const rx_batch_lines *restrict p, const uint8_t *restrict hay, size_t *restrict at, size_t end, int mode, uint32_t *restrict wait, size_t *restrict known)
+{
+    size_t i = *at;
+    uint32_t idle = 0;
+    while (i < end) {
+        if (RX_LIKELY(i && end - i >= 128)) {
+            NAME(block) x, y;
+            for (size_t k = 0; k < 64 / W; k++) { x.v[k] = NAME(line_keys)(p, hay + i + k * W, mode); y.v[k] = NAME(line_keys)(p, hay + i + 64 + k * W, mode); }
+            V any = OR(x.v[0], y.v[0]);
+            for (size_t k = 1; k < 64 / W; k++) any = OR(any, OR(x.v[k], y.v[k]));
+            if (!BITS(any)) {
+                i += 128;
+                if (mode != LINES_KEY && p->musts && ++idle >= *wait) {      /* none for a while: perhaps there is none for long */
+                    const size_t to = next_line_with(p, hay, i, end, known);
+                    if (to == RX_NONE) break;
+                    *wait = to - i >= 1024 ? 1 : *wait < 1024 ? 2 * *wait : 1024;
+                    idle = 0;
+                    i = to;
+                }
+                continue;
+            }
+            uint64_t e = NAME(bits)(x);
+            if (!e) { i += 64; e = NAME(bits)(y); }
+            *at = i;
+            return e;
+        }
+        uint64_t e = 0;
+        for (size_t k = 0; k < 64 && k < end - i; k++) e |= (uint64_t)NAME(line_key)(p, hay, i + k, mode) << k;
+        if (e) { *at = i; return e; }
+        i += 64;
+    }
+    *at = end;
+    return 0;
+}
+static ALWAYS bool NAME(line_ends)(const uint8_t *restrict hay, size_t at, size_t len) { return at == len || hay[at] == '\n'; }
+/* A way from k on, its steps from i on: where the match ends, or RX_NONE. *cut: that is not certain, as there is more text than it was to look at. */
+static ALWAYS size_t NAME(line_way)(const rx_batch_lines *restrict p, const rx_batch_parts *restrict w, uint32_t i, const uint8_t *restrict hay, size_t k, size_t end, size_t len, size_t *restrict far, bool *restrict cut)
+{
+    const size_t to = end - k > rx_long_line ? k + rx_long_line : end;
+    const size_t z = NAME(parts_on)(w, i, hay, k, to, NULL, far);
+    if (RX_UNLIKELY(to < end) && ((z != RX_NONE && z > *far ? z : *far) + p->slack >= to)) { *cut = true; return RX_NONE; }
+    return z != RX_NONE && p->to && !NAME(line_ends)(hay, z, len) ? RX_NONE : z;
+}
+static ALWAYS size_t NAME(lines_by)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len, rx_match *restrict m, size_t cap, rx_span *restrict groups, size_t ngroups, size_t *restrict unsure, int mode)
+{
+    const rx_batch_lines *const restrict p = q->lines;
+    const size_t begun = at;
+    size_t n = 0, last = at, waste = 0, known = 0;
+    uint32_t wait = rx_lines_idle, fails = 0;
+    uint64_t e = 0;
+    while (n < cap) {
+        if (!e && !(e = NAME(next_lines)(p, hay, &at, end, mode, &wait, &known))) break;
+        const size_t k = at + (size_t)__builtin_ctzll(e);
+        e &= e - 1;
+        if (!e) at += 64;
+        if (k < last) continue;
+        size_t s = k, z;
+        uint32_t w = 0;
+        if (mode == LINES_END) {
+            s = NAME(run_start)(&p->run, hay, last, k);
+            if (s == RX_NONE || s == k) continue;
+            z = k;
+            if (set_has(p->run.set, '\n')) {            /* on to the last line end that it has */
+                z = NAME(run_end)(p->run.set, p->run.high, p->run.ranges, p->run.nranges, hay, k, end);
+                if (z < end || !NAME(line_ends)(hay, z, len)) while (hay[--z] != '\n') {}
+            }
+        } else {
+            if (mode == LINES_KEY) {
+                while (s > last && hay[s - 1] < 0x80 && set_has(p->run.set, hay[s - 1])) s--;
+                if (s > last && hay[s - 1] >= 0x80) { rx_batch_step rest = p->run; rest.min = 0; s = NAME(run_start)(&rest, hay, last, s); }
+                if (s && hay[s - 1] != '\n') { while (s < k && hay[s] != '\n') s++; if (s == k) continue; s++; }
+                if (s == k && p->run.min) continue;
+            }
+            size_t far = k;
+            bool cut = false;
+            z = NAME(line_way)(p, p->way[0], mode == LINES_KEY, hay, k, end, len, &far, &cut);
+            if (z == RX_NONE && !cut && p->way[1]) z = NAME(line_way)(p, p->way[w = 1], 0, hay, k, end, len, &far, &cut);
+            if (z == RX_NONE) {                         /* attempts can go far past the next line, over and over */
+                waste += far - k;
+                if (RX_UNLIKELY(cut || waste > 8 * (k - begun) + rx_long_line)) { *unsure = mode == LINES_KEY ? last : k; return n; }
+                if (mode == LINES_FROM && p->musts && ++fails >= wait) {
+                    const size_t to = next_line_with(p, hay, k + 1, end, &known);
+                    if (to == RX_NONE) break;
+                    wait = to - k >= 1024 ? 1 : wait < 1024 ? 2 * wait : 1024;
+                    fails = 0;
+                    if (to >= at + 64) { at = to; e = 0; }
+                }
+                continue;
+            }
+        }
+        if (groups) {
+            size_t begin[PART_STEPS + 1];
+            if (mode == LINES_END) { begin[0] = s; begin[1] = z; }
+            else NAME(parts_on)(p->way[w], 0, hay, s, end, begin, NULL);
+            part_groups(p->way[w], q->ngroups, begin, s, z, groups + n * ngroups, ngroups);
+        }
+        m[n++] = (rx_match){s, z, 0};
+        last = z;
+    }
+    if (mode == LINES_END && n < cap && end > last && NAME(line_ends)(hay, end, len)) {        /* the end of the text is one, too */
+        const size_t s = NAME(run_start)(&p->run, hay, last, end);
+        if (s != RX_NONE && s < end) {
+            if (groups) part_groups(p->way[0], q->ngroups, (const size_t[2]){s, end}, s, end, groups + n * ngroups, ngroups);
+            m[n++] = (rx_match){s, end, 0};
+        }
+    }
+    return n;
+}
+static __attribute__((noinline)) size_t NAME(lines_from)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len, rx_match *restrict m, size_t cap, rx_span *restrict groups, size_t ngroups, size_t *restrict unsure)
+{
+    return NAME(lines_by)(q, hay, at, end, len, m, cap, groups, ngroups, unsure, LINES_FROM);
+}
+static __attribute__((noinline)) size_t NAME(lines_key)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len, rx_match *restrict m, size_t cap, rx_span *restrict groups, size_t ngroups, size_t *restrict unsure)
+{
+    return NAME(lines_by)(q, hay, at, end, len, m, cap, groups, ngroups, unsure, LINES_KEY);
+}
+static __attribute__((noinline)) size_t NAME(lines_end)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len, rx_match *restrict m, size_t cap, rx_span *restrict groups, size_t ngroups, size_t *restrict unsure)
+{
+    return NAME(lines_by)(q, hay, at, end, len, m, cap, groups, ngroups, unsure, LINES_END);
+}
+/* ^.*error.*$ */
+static __attribute__((noinline)) size_t NAME(lines_word)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len, rx_match *restrict m, size_t cap, rx_span *restrict groups, size_t ngroups)
+{
+    const rx_batch_lines *const restrict p = q->lines;
+    const rx_batch_step *const v = &p->run;
+    size_t n = 0, last = at;
+    while (n < cap && at < end) {
+        size_t z;
+        const size_t k = NAME(seek)(p->words, hay, at, end), s = k == RX_NONE ? RX_NONE : NAME(run_start)(v, hay, last, k);
+        if (s == RX_NONE) break;
+        if (p->from && s && hay[s - 1] != '\n') {       /* nor from any other word in this line */
+            at = next_byte(hay, k, end, '\n');
+            if (at == RX_NONE) break;
+            continue;
+        }
+        uint32_t w = 0;
+        while (w < p->words->n && !(p->words->len[w] <= end - k && one_word(p->words, w, hay + k))) w++;
+        z = NAME(run_end)(v->set, v->high, v->ranges, v->nranges, hay, k + p->words->len[w], end);
+        if (p->to && !NAME(line_ends)(hay, z, len)) { at = z - k > p->words->max ? z - p->words->max + 1 : k + 1; continue; }     /* a word that ends before z leads there again */
+        if (groups && ngroups) part_groups(NULL, 0, NULL, s, z, groups + n * ngroups, ngroups);
+        m[n++] = (rx_match){s, z, 0};
+        at = last = z;
+    }
+    return n;
+}
+static size_t NAME(lines)(const rx_batch *restrict q, const uint8_t *restrict hay, size_t at, size_t end, size_t len, rx_match *restrict m, size_t cap, rx_span *restrict groups, size_t ngroups, size_t *restrict unsure)
+{
+    switch (q->lines->mode) {
+    case LINES_FROM: return NAME(lines_from)(q, hay, at, end, len, m, cap, groups, ngroups, unsure);
+    case LINES_KEY:  return NAME(lines_key)(q, hay, at, end, len, m, cap, groups, ngroups, unsure);
+    case LINES_END:  return NAME(lines_end)(q, hay, at, end, len, m, cap, groups, ngroups, unsure);
+    default:         return NAME(lines_word)(q, hay, at, end, len, m, cap, groups, ngroups);
+    }
 }
 
 static size_t NAME(batch)(const rx_batch *q, const uint8_t *hay, size_t at, size_t end, size_t len, rx_match *m, size_t cap, size_t want, size_t *mid, size_t *unsure, bool *wider)

@@ -51,7 +51,7 @@ struct rx_cache {
     size_t   pause;                     /* what rest was last set to */
 };
 
-static const char *const batches[BATCH_COUNT] = {"none", "run", "word", "between", "fixed", "pair", "words", "phrase", "chain", "parts"};
+static const char *const batches[BATCH_COUNT] = {"none", "run", "word", "between", "fixed", "pair", "words", "phrase", "chain", "parts", "lines"};
 static const char *const strategies[] = {"core", "literal", "reverse anchored", "reverse suffix", "reverse inner"};
 
 enum { GROUP_MIN = 3, FEW_PATTERNS = 128, FEW_GROUPS = 8, FIRST_GROUPS = 16, MAX_GROUPS = 64,      /* measured, but for the maximum: that is for memory */
@@ -346,7 +346,7 @@ static void plan_batch(rx_ctx *x, rx_hir *const *hirs, size_t n, const rx_option
     if (n != 1 || re->all || (opt->flags & RX_PIKE_ONLY) == RX_PIKE_ONLY) return;
     const rx_prefilter *const pf = re->strategy >= RX_S_REVERSE_SUFFIX ? &re->aux : &re->pf;
     const bool rare = re->strategy == RX_S_REVERSE_ANCHORED || (pf->fast && (re->strategy == RX_S_LITERAL || (pf->nlits == 1 && pf->min_len > 1)));
-    rx_batch_plan(x, hirs[0], re->max_groups, rare, pf->fast && re->strategy < RX_S_REVERSE_SUFFIX, copy, &re->batch);
+    rx_batch_plan(x, hirs[0], re->max_groups, rare, pf->fast && re->strategy < RX_S_REVERSE_SUFFIX, copy, opt->line_terminator == '\n', &re->batch);
     re->ahead = re->batch.kind && !straight_to_end(&re->batch);
     if (re->batch.kind) RX_DEBUG("rx_next_batch can find many matches at once, as a \"%s\"", batches[re->batch.kind]);
 #else
@@ -1036,10 +1036,10 @@ static inline __attribute__((always_inline)) void hand_out(rx_ahead *a, rx_iter 
     if (groups) for (size_t g = 0; g < n; g++) groups[g] = a->g[i * a->spans + g];
     it->in.start = it->last_end = a->at = m->end;
 }
-/* One match. BATCH_PARTS has next to nothing to prepare, so even for one it is faster than the engines. */
+/* One match. BATCH_PARTS and BATCH_LINES have next to nothing to prepare, so even for one it is faster than the engines. */
 static bool only_next(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m, rx_span *groups, size_t n)
 {
-    return re->batch.kind == BATCH_PARTS ? rx_next_batch(re, c, it, m, 1, groups, n) != 0 : advance(re, c, it, m, groups, n);
+    return re->batch.kind >= BATCH_PARTS ? rx_next_batch(re, c, it, m, 1, groups, n) != 0 : advance(re, c, it, m, groups, n);
 }
 static __attribute__((noinline)) bool look_ahead(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m, rx_span *groups, size_t n)
 {
@@ -1140,7 +1140,7 @@ size_t rx_next_batch(const rx_regex *re, rx_cache *c, rx_iter *it, rx_match *m, 
         for (rx_input part = *in;;) {
             size_t unsure;
             size_t k = rx_batch_search(&re->batch, &part, m, cap, groups, n, &unsure, &c->masks);
-            const bool chain = re->batch.kind == BATCH_CHAIN;
+            const bool chain = re->batch.kind == BATCH_CHAIN || re->batch.kind == BATCH_LINES;
             if ((!k || chain) && unsure != RX_NONE) {
                 const size_t most = chain ? (size_t)FAR << 4 : FAR;
                 c->near = unsure - part.start >= (chain ? FAR : 64) || !c->near ? NEAR : c->near < most ? 2 * c->near : most;
@@ -1191,7 +1191,7 @@ size_t rx_reach(const rx_regex *re)
 {
     /* what a look-around looks at comes on top. For a run: the shortest there can be, and it is only a match if it is as long */
     if ((re->batch.after || re->batch.tail) && re->batch.kind != BATCH_FIXED && (re->batch.kind != BATCH_CHAIN || re->batch.chain->open)) return 0;     /* where a run is cut off there is no match at all */
-    if (re->batch.whole || re->batch.kind == BATCH_PARTS) return re->reach ? re->reach + 16 : 0;
+    if (re->batch.whole || re->batch.kind >= BATCH_PARTS) return re->reach ? re->reach + 16 : 0;
     if (re->batch.kind == BATCH_RUN || re->batch.kind == BATCH_WORD) return 4 * (size_t)re->batch.min + 16;
     /* the search takes a run that ends where it may not look for one without its end, and could then find another word in the one before it */
     if (re->batch.kind == BATCH_PHRASE && re->batch.close != 0xFF && re->batch.words->nested) return 0;

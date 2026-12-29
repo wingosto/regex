@@ -1037,8 +1037,150 @@ static uint8_t plan_parts(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t 
     return BATCH_PARTS;
 }
 
+/* ---- ^ and $ of lines ----------------------------------------------------------------------- */
+
+static void first_of_run(rx_batch_lines *p, const rx_batch_step *v)
+{
+    for (uint32_t i = 0; i < 16; i++) p->first[i] |= v->set[i];
+    p->high = p->high || v->high != HIGH_NONE;
+}
+/* The steps of t from `from` on, without a group's own step; NULL: there is more than one way to match, or a match can be empty. eol: a line end has to come
+ * after them, which is a step as any other as far as that is concerned. */
+static const rx_batch_parts *plan_way(rx_ctx *x, const pieces *t, uint32_t from, bool eol, rx_batch_lines *q)
+{
+    pieces *const w = rx_alloc(x, sizeof *w);
+    *w = *t;
+    w->n = t->n - from;
+    if (!w->n || w->n + eol > PART_STEPS) return NULL;
+    memmove(w->v, t->v + from, w->n * sizeof *w->v);
+    for (uint32_t i = 0; i < w->n; i++) w->v[i].of = w->v[i].of > from ? (uint8_t)(w->v[i].of - from) : 0;
+    bool some = false;
+    for (uint32_t i = 0; i < w->n; i++) {
+        const rx_batch_step *const s = &w->v[i].run;
+        some = some || (!w->v[i].kind && !w->v[i].of && s->min);
+        const uint32_t most = s->max > s->min ? s->max : s->min;
+        if (most > 1000) return NULL;
+        if (4 * most + 16 > q->slack) q->slack = 4 * most + 16;
+    }
+    if (!some) return NULL;
+    if (eol) {
+        w->v[w->n] = (rx_batch_part){.run = {.min = 1, .max = 1}};
+        set_add(w->v[w->n++].run.set, '\n');
+    }
+    for (uint32_t i = 0; i < w->n; i++) if (!plain_choice(w, i, true)) return NULL;
+    w->n -= eol;
+    for (uint32_t i = 0; i < w->n; i++) {       /* what it can begin with */
+        if (w->v[i].kind) continue;
+        first_of_run(q, &w->v[i].run);
+        if (!w->v[i].run.min) continue;
+        if (!w->v[i].of) break;
+        i = w->v[i].of - 1u + w->v[w->v[i].of - 1u].inside;     /* or with what is after the group */
+    }
+    uint8_t (*const places)[2] = rx_alloc(x, (t->ngroups + (size_t)1) * sizeof *places);
+    for (uint32_t g = 0; g <= t->ngroups; g++) {
+        const uint32_t a = t->at[g][0], b = t->at[g][1], in = t->v[0].inside;
+        places[g][0] = places[g][1] = NOWHERE;
+        if (a == NOWHERE || (from > 1 && a && b <= in + 1u)) continue;          /* it is in the part that is left out */
+        places[g][0] = (uint8_t)(a > from ? a - from : 0);
+        places[g][1] = (uint8_t)(b > from ? b - from : 0);
+    }
+    rx_batch_parts *const p = rx_alloc(x, sizeof *p + w->n * sizeof *w->v);
+    *p = (rx_batch_parts){.at = (const uint8_t (*)[2])places, .n = (uint8_t)w->n};
+    memcpy(p->v, w->v, w->n * sizeof *w->v);
+    return p;
+}
+/* The rarest step that every match has, if it has few members: where there is none of those, there is no need to look at lines.
+ * over: before v there can be line ends. */
+static void find_must(rx_batch_lines *p, const rx_batch_part *v, uint32_t n, bool over)
+{
+    uint32_t best = 256;
+    for (uint32_t i = 0; i < n; i++) {
+        const rx_batch_step *const s = &v[i].run;
+        uint8_t b[3] = {0};
+        uint32_t k = 0;
+        if (v[i].kind) continue;
+        for (uint32_t c = 0; c < 0x80; c++) if (set_has(s->set, c)) { if (k < 3) b[k] = (uint8_t)c; k++; }
+        if (over && p->musts && !p->over) break;        /* one that tells the line is worth more */
+        if (!v[i].of && s->min && !s->high && k <= 3 && !set_has(s->set, '\n') && common(s) < best) {
+            best = common(s);
+            p->musts = (uint8_t)k;
+            p->over = over;
+            for (uint32_t j = 0; j < 3; j++) p->must[j] = b[j < k ? j : 0];
+        }
+        over = over || set_has(s->set, '\n');
+    }
+}
+static bool any_run(const rx_hir *h) { return h->kind == RX_H_REP && !h->min && h->max == RX_INF && h->greedy && h->u.sub->kind == RX_H_CLASS; }
+static uint8_t plan_lines(rx_ctx *x, const rx_hir *h, uint32_t ngroups, uint8_t (*at)[2], bool rare, rx_batch *q)
+{
+    if (h->kind != RX_H_CAT || !h->n) return BATCH_NONE;
+    const bool from = h->u.subs[0]->kind == RX_H_LOOK, to = h->n > 1 && h->u.subs[h->n - 1]->kind == RX_H_LOOK;
+    if ((from && h->u.subs[0]->look != RX_L_START_LF) || (to && h->u.subs[h->n - 1]->look != RX_L_END_LF)) return BATCH_NONE;
+    const uint32_t n = h->n - from - to;
+    const rx_hir *const *const v = (const rx_hir *const *)h->u.subs + from;
+    rx_batch_lines *const p = rx_alloc(x, sizeof *p);
+    *p = (rx_batch_lines){.from = from, .to = to};
+    if (n == 3 && ngroups <= 1 && any_run(v[0]) && any_run(v[2])) {
+        row t = {0};
+        uint8_t none[1][2];
+        if (!add(&t, v[0]->u.sub, ONCE, true) || !add(&t, v[2]->u.sub, ONCE, true) || !same_items(&t.v[0], &t.v[1]) || set_has(t.v[0].set, '\n')) return BATCH_NONE;
+        const rx_batch_words *const w = plan_words(x, v[1], 0, none, false);
+        if (!w || w->odd || w->before || w->after || w->min < 2) return BATCH_NONE;
+        for (uint32_t i = 0; i < w->n; i++) for (uint32_t k = 0; k < w->len[i]; k++) {       /* they have to be able to be part of the runs */
+            const uint8_t b = w->v[i].text[k], other = b ^ w->v[i].low[k];
+            if (b >= 0x80 ? t.v[0].high != HIGH_BYTES : !set_has(t.v[0].set, b) || !set_has(t.v[0].set, other)) return BATCH_NONE;
+        }
+        p->run = (rx_batch_step){.high = t.v[0].high};
+        memcpy(p->run.set, t.v[0].set, sizeof p->run.set);
+        if (p->run.high == HIGH_RANGES) { p->run.ranges = v[0]->u.sub->u.ranges; p->run.nranges = v[0]->u.sub->n; }
+        p->mode = LINES_WORD;
+        p->words = w;
+        q->lines = p;
+        return BATCH_LINES;
+    }
+    if (!from && !to) return BATCH_NONE;
+    pieces *const t = rx_alloc(x, sizeof *t);
+    memset(t, 0, sizeof *t);
+    t->ngroups = ngroups;
+    t->at = at;
+    for (uint32_t i = 0; i < n; i++) if (!gather(t, v[i], 0)) return BATCH_NONE;
+    const rx_batch_step *const run = &t->v[0].run;
+    if (!from) {
+        if (t->n != 1 || t->v[0].kind || !run->min || run->min > 1000 || run->max > 1000 || (set_has(run->set, '\n') && (run->min > 1 || run->max))) return BATCH_NONE;
+        p->mode = LINES_END;
+        p->run = *run;
+        first_of_run(p, run);
+        if (!(p->way[0] = plan_way(x, t, 0, false, p))) return BATCH_NONE;      /* for its groups */
+        find_must(p, t->v, 1, false);
+        q->lines = p;
+        return BATCH_LINES;
+    }
+    const rx_batch_step *const next = &t->v[1].run;
+    uint32_t members = 0;
+    for (uint32_t i = 0; i < 16; i++) members += (uint32_t)__builtin_popcount(run->set[i]);
+    if (t->n > 1 && !t->v[0].kind && !run->max && run->min <= 1 && set_has(run->set, '\n') && members <= 8) {     /* most keys have none of it before them */
+        if (t->v[1].kind || t->v[1].of || next->min != 1 || next->max != 1 || (p->key = byte_of(next, &p->low)) == 0xFF || runs_overlap(run, next)) return BATCH_NONE;
+        p->mode = LINES_KEY;
+        p->run = *run;
+    } else if (rare) return BATCH_NONE;
+    const uint32_t in = t->v[0].kind == PART_OPT ? t->v[0].inside : 0;
+    if (in && !plain_choice(t, 0, true)) {
+        for (uint32_t i = 1; i <= in; i++) t->v[i].of = 0;
+        p->way[0] = plan_way(x, t, 1, to, p);
+        p->way[1] = plan_way(x, t, in + 1, to, p);
+        if (!p->way[1]) return BATCH_NONE;
+    } else p->way[0] = plan_way(x, t, 0, to, p);
+    if (!p->way[0]) return BATCH_NONE;
+    const rx_batch_parts *const all = p->way[p->way[1] != NULL];
+    bool over = false;                      /* in the optional part that way[1] is without */
+    for (uint32_t i = 1; p->way[1] && i <= in; i++) over = over || (!t->v[i].kind && set_has(t->v[i].run.set, '\n'));
+    if (p->mode == LINES_FROM) find_must(p, all->v, all->n, over);
+    q->lines = p;
+    return BATCH_LINES;
+}
+
 /* All that planning needs, and where it writes. */
-typedef struct { rx_ctx *x; uint32_t ngroups; uint8_t (*at)[2]; bool rare, fast; rx_batch *q; rx_batch_place *place; } plan;
+typedef struct { rx_ctx *x; uint32_t ngroups; uint8_t (*at)[2]; bool rare, fast, lf; rx_batch *q; rx_batch_place *place; } plan;
 static void again(const plan *p)
 {
     *p->q = (rx_batch){0};
@@ -1052,6 +1194,7 @@ static uint8_t try_row(const plan *p, const rx_hir *h)
 }
 static uint8_t try_phrase(const plan *p, const rx_hir *h) { again(p); return plan_phrase(p->x, h, p->ngroups, p->at, p->q, p->place); }
 static uint8_t try_parts(const plan *p, const rx_hir *h) { again(p); return plan_parts(p->x, h, p->ngroups, p->at, p->rare, p->q); }
+static uint8_t try_lines(const plan *p, const rx_hir *h) { again(p); return p->lf ? plan_lines(p->x, h, p->ngroups, p->at, p->rare, p->q) : BATCH_NONE; }
 static uint8_t try_chain(const plan *p, const rx_hir *h) { again(p); return plan_chain(p->x, h, p->ngroups, p->at, p->fast, p->q); }
 
 /* ---- \b ------------------------------------------------------------------------------------- */
@@ -1224,18 +1367,25 @@ static uint8_t plan_slide(const plan *p, const rx_hir *h)
     return BATCH_NONE;
 }
 
-void rx_batch_plan(rx_ctx *x, const rx_hir *h, uint32_t ngroups, bool rare, bool fast, bool copy, rx_batch *q)
+static void own_parts(rx_ctx *x, const rx_batch_parts *p)
+{
+    for (uint32_t i = 0; p && i < p->n; i++) {
+        rx_batch_step *const v = (rx_batch_step *)(uintptr_t)&p->v[i].run;
+        if (v->nranges) v->ranges = own_ranges(x, v->ranges, v->nranges);
+    }
+}
+void rx_batch_plan(rx_ctx *x, const rx_hir *h, uint32_t ngroups, bool rare, bool fast, bool copy, bool lf, rx_batch *q)
 {
     row t = {.ngroups = ngroups};
     rx_batch_place place[PLACES] = {{FROM_START, 0}};
     t.at = rx_alloc(x, (ngroups + (size_t)1) * sizeof *t.at);
-    const plan p = {x, ngroups, t.at, rare, fast, q, place};
+    const plan p = {x, ngroups, t.at, rare, fast, lf, q, place};
     uint8_t kind = BATCH_NONE;
     again(&p);
     if ((q->words = plan_words(x, h, ngroups, t.at, false))) {
         kind = BATCH_WORDS;
         place[1] = (rx_batch_place){FROM_END, 0};
-    } else if (!(kind = try_row(&p, h)) && !(kind = try_phrase(&p, h)) && !(kind = try_chain(&p, h)) && !(kind = plan_bounded(&p, h)) && !(kind = plan_slide(&p, h))) kind = try_parts(&p, h);
+    } else if (!(kind = try_row(&p, h)) && !(kind = try_phrase(&p, h)) && !(kind = try_chain(&p, h)) && !(kind = plan_bounded(&p, h)) && !(kind = plan_slide(&p, h)) && !(kind = try_parts(&p, h))) kind = try_lines(&p, h);
     if (!kind) { *q = (rx_batch){0}; return; }
     if (copy) {                                 /* the HIR is not ours to keep */
         if (q->nranges) q->ranges = own_ranges(x, q->ranges, q->nranges);
@@ -1243,14 +1393,17 @@ void rx_batch_plan(rx_ctx *x, const rx_hir *h, uint32_t ngroups, bool rare, bool
             rx_batch_step *const v = (rx_batch_step *)(uintptr_t)&q->chain->v[i];
             if (v->nranges) v->ranges = own_ranges(x, v->ranges, v->nranges);
         }
-        for (uint32_t i = 0; kind == BATCH_PARTS && i < q->parts->n; i++) {
-            rx_batch_step *const v = (rx_batch_step *)(uintptr_t)&q->parts->v[i].run;
+        if (kind == BATCH_PARTS) own_parts(x, q->parts);
+        if (kind == BATCH_LINES) {
+            own_parts(x, q->lines->way[0]);
+            own_parts(x, q->lines->way[1]);
+            rx_batch_step *const v = (rx_batch_step *)(uintptr_t)&q->lines->run;
             if (v->nranges) v->ranges = own_ranges(x, v->ranges, v->nranges);
         }
     }
     q->ngroups = ngroups;
     q->kind = kind;
-    if (kind == BATCH_CHAIN || kind == BATCH_PARTS) return;        /* they have their own places */
+    if (kind >= BATCH_CHAIN) return;        /* they have their own places */
     rx_batch_place (*const groups)[2] = rx_alloc(x, (ngroups + (size_t)1) * sizeof *groups);
     for (uint32_t g = 1; g < ngroups; g++) for (uint32_t e = 0; e < 2; e++) groups[g][e] = t.at[g][e] == NOWHERE ? (rx_batch_place){FROM_NOWHERE, 0} : place[t.at[g][e]];
     q->groups = (const rx_batch_place (*)[2])groups;
@@ -1324,6 +1477,25 @@ static size_t next_byte(const uint8_t *hay, size_t at, size_t end, uint8_t b)
 #endif
 }
 
+/* From where on a line can match, as there is one of `must` in it; `at` if that is near or not known, RX_NONE: nowhere. *known: where the last one
+ * was found, 0 at first; without that a far one would be looked for over and over. Not to be looked into by the compiler: see rx_find_far. */
+static RX_NOIPA size_t next_line_with(const rx_batch_lines *restrict p, const uint8_t *restrict hay, size_t at, size_t end, size_t *restrict known)
+{
+#if RX_WITH_PREFILTER || RX_WITH_FULL_DFA || RX_WITH_LAZY_DFA
+    static const uint8_t line[3] = {'\n', '\n', '\n'};
+    const size_t since = at - (p->mode == LINES_END && at);         /* what is before a line end at `at` counts */
+    if (!*known || *known < since) *known = p->musts == 1 ? rx_find_far(hay, since, end, p->must[0]) : rx_find_bytes(hay, since, end, p->must);
+    const size_t to = *known;
+    if (to == RX_NONE) return to;
+    if (p->mode == LINES_END) return to < at ? at : to;
+    if (p->over || to - at < 256) return at;
+    const size_t from = rx_rfind_bytes(hay, at, to, line);
+    return from != RX_NONE ? from + 1 : at && hay[at - 1] == '\n' ? at : to;     /* to: it is all one line, which began before */
+#else
+    (void)p; (void)hay; (void)end; (void)known;
+    return at;
+#endif
+}
 /* Whether the second byte that a match needs is far from `at`. */
 uint32_t rx_far_off = 4096;
 static __attribute__((noinline)) bool far_off(const rx_batch_chain *restrict c, const uint8_t *restrict hay, size_t at, size_t end)
@@ -1455,6 +1627,24 @@ static RX_COLD size_t odd_word(const rx_batch_words *restrict p, uint32_t w, con
 }
 /* BATCH_CHAIN: the last run of each step. What begins within it ends there too. failed: and what comes after it was no match. */
 typedef struct { size_t from[BATCH_STEPS], to[BATCH_STEPS]; bool failed[BATCH_STEPS]; size_t lost_from[BATCH_STEPS], lost_to[BATCH_STEPS]; } chain_runs;
+/* BATCH_LINES: how much text after a line start is looked at, and how much of that can be for nothing. */
+uint32_t rx_long_line = 1 << 16;
+/* After how many blocks without a line to try, or attempts that fail, it looks for a byte that every match has. */
+uint32_t rx_lines_idle = 8;
+/* The groups of a match from s to z, from where the steps of p begin. */
+static ALWAYS void part_groups(const rx_batch_parts *restrict p, size_t have, const size_t *restrict begin, size_t s, size_t z, rx_span *restrict g, size_t n)
+{
+    if (n) g[0] = (rx_span){s, z};
+    for (size_t i = 1; i < n; i++) {
+        const bool is = i < have && p->at[i][0] != NOWHERE && begin[p->at[i][0]] != RX_NONE;
+        g[i] = is ? (rx_span){begin[p->at[i][0]], begin[p->at[i][1]]} : (rx_span){RX_NONE, RX_NONE};
+    }
+}
+static bool one_word(const rx_batch_words *restrict p, uint32_t w, const uint8_t *restrict text)
+{
+    for (uint32_t i = 0; i < p->len[w]; i++) if ((text[i] | p->v[w].low[i]) != p->v[w].text[i]) return false;
+    return true;
+}
 /* How far a run of what is from s to e goes: no more than max characters; RX_NONE: fewer than min. */
 static ALWAYS size_t limited(const rx_batch_step *restrict v, const uint8_t *restrict hay, size_t s, size_t e)
 {
@@ -1547,6 +1737,13 @@ static __attribute__((noinline)) size_t parts_search(const rx_batch *q, const rx
 #endif
     return parts_16(q, in->hay, in->start, in->end, m, cap, groups, n);
 }
+static __attribute__((noinline)) size_t lines_search(const rx_batch *q, const rx_input *in, rx_match *m, size_t cap, rx_span *groups, size_t n, size_t *unsure)
+{
+#if RX_WITH_AVX2
+    if (rx_avx2()) return lines_32(q, in->hay, in->start, in->end, in->len, m, cap, groups, n, unsure);
+#endif
+    return lines_16(q, in->hay, in->start, in->end, in->len, m, cap, groups, n, unsure);
+}
 static size_t masked(const rx_batch *q, const rx_input *in, size_t at, rx_match *m, size_t k, size_t cap, rx_span *groups, size_t n, size_t *unsure)
 {
 #if RX_WITH_AVX2
@@ -1605,6 +1802,7 @@ size_t rx_batch_search(const rx_batch *q, const rx_input *in, rx_match *m, size_
     }
     *unsure = RX_NONE;
     if (q->kind == BATCH_PARTS) return parts_search(q, in, m, cap, groups, n);
+    if (q->kind == BATCH_LINES) return lines_search(q, in, m, cap, groups, n, unsure);
     if (q->kind == BATCH_CHAIN) return chain_search(q, in, m, cap, groups, n, unsure, masks);
     enum { MIDS = 256, RAW = 128 };
     size_t mids[MIDS], k = 0;
