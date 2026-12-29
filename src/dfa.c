@@ -22,7 +22,8 @@ typedef struct {
     uint32_t off, n, np, chain, hash;
     int32_t  worth;                     /* of skipping: see skipped(). Of states without that: how often they were stayed in, see stay() */
     uint8_t  ctx, exit[3];              /* the bytes that lead out of it, */
-    bool     asked, skip, high;         /* if asked, and skip; high: and all that are not ASCII */
+    uint8_t  asked;                     /* whether it is one to skip in: ASKED, or TIRED: it was, but that did not pay */
+    bool     skip, high;                /* high: also all bytes that are not ASCII */
     uint8_t  run;                       /* n: runs[n - 1] is for it */
 } dstate;
 _Static_assert(sizeof(dstate) == 32, "searches look these up for every match");
@@ -41,6 +42,8 @@ struct rx_dfa {
     uint32_t *hash, hash_mask;
     uint32_t  start_cache[2][CTX_ALL];        /* unanchored forward starts, and anchored ones */
     rx_luck   luck;                     /* of rx_dfa_hop */
+    size_t    rested;                   /* how much text searches had before them since a state got TIRED, only counting long ones; */
+    uint32_t  rests;                    /* and how often such have been given another chance */
     rx_sparse seen, next;
     uint32_t *stack, *pids;
     uint32_t  clears, min_clears, min_bytes;
@@ -67,7 +70,8 @@ struct rx_dfa {
     uint32_t *starts, *first_at, *first_n;      /* the last two are part of one allocation */
     size_t    nstarts, cap_starts;
 };
-enum { SPECIAL_WIDE = 1, SPECIAL_RUN = 2 };      /* the same as `wide`; wants_run is to be made */
+enum { SPECIAL_WIDE = 1, SPECIAL_RUN = 2, SPECIAL_TIRED = 4, LONG_TEXT = 4096 };      /* the same as `wide`; wants_run is to be made; some state is TIRED */
+enum { ASKED = 1, TIRED };
 enum { STARTS_ASK, STARTS_YES, STARTS_NO };
 
 static uint32_t shift_for(uint32_t ncls) { uint32_t s = 0; while ((1u << s) < ncls + 1) s++; return s; }
@@ -215,7 +219,7 @@ static void forget(rx_dfa *d)
     d->nst = 0;
     d->npool = d->nside = 0;
     d->nruns = 0;
-    d->special &= (uint8_t)~SPECIAL_RUN;
+    d->special &= (uint8_t)~(SPECIAL_RUN | SPECIAL_TIRED);
     if (d->cap_side_of) memset(d->side_of, 0xFF, d->cap_side_of * sizeof *d->side_of);
     memset(d->hash, 0xFF, ((size_t)d->hash_mask + 1) * sizeof *d->hash);
     memset(d->start_cache, 0xFF, sizeof d->start_cache);
@@ -604,6 +608,11 @@ static inline uint32_t ctx_after(const rx_dfa *d, const uint8_t *hay, size_t len
 
 /* ---- skipping -------------------------------------------------------------------------------- */
 
+static void tag_loops(rx_dfa *d, uint32_t off, bool skip)
+{
+    uint32_t *const row = d->trans + off;
+    for (uint32_t c = 0; c < d->eoi; c++) if (row[c] < ID_DEAD && (row[c] & OFFSET_MASK) == off) row[c] = skip ? row[c] | TAG_SKIP : row[c] & ~TAG_SKIP;
+}
 /* States that lead to themselves on most bytes, as in "[^"]*", need not look at every one of them. When a state is
  * first seen to do that, this works out which bytes lead elsewhere. If they are few, or few and all that are not
  * ASCII, the state is tagged, and searches look for those with vectors. */
@@ -611,7 +620,7 @@ static RX_COLD uint32_t ask(rx_dfa *d, uint32_t id, size_t at)
 {
     const uint32_t off = id & OFFSET_MASK, i = off >> d->shift;
     if (d->st[i].asked) return id;
-    d->st[i].asked = true;
+    d->st[i].asked = ASKED;
     /* step() must not clear the cache here */
     if (d->nst + d->eoi > d->max_st || d->npool + (size_t)d->eoi * (d->nfa->n + d->nfa->npat) > d->max_pool) return id;
     const uint32_t clears = d->clears;          /* that leaves running out of memory */
@@ -632,7 +641,7 @@ static RX_COLD uint32_t ask(rx_dfa *d, uint32_t id, size_t at)
     for (uint32_t k = 0; k < 3; k++) s->exit[k] = out[k < n ? k : 0];
     s->high = high;
     s->skip = true;
-    for (uint32_t c = 0; c < d->eoi; c++) if (d->trans[off + c] < ID_DEAD && (d->trans[off + c] & OFFSET_MASK) == off) d->trans[off + c] |= TAG_SKIP;
+    tag_loops(d, off, true);
     return id | TAG_SKIP;
 }
 
@@ -643,8 +652,8 @@ static __attribute__((noinline)) uint32_t explore(rx_dfa *d, uint32_t prev, uint
     return to < ID_DEAD && (to & OFFSET_MASK) == prev && d->clears == clears ? ask(d, to, at) : to;
 }
 
-/* Keeps account of whether skipping pays; if it is only by a few bytes at a time, no more of it. */
-enum { SKIP_COST = 8 };         /* measured */
+/* Keeps account of whether skipping pays; if it is only by a few bytes at a time, no more of it for now: see wake(). */
+enum { SKIP_COST = 8, RESTS = 12 };         /* SKIP_COST: measured */
 static inline void skipped(rx_dfa *d, uint32_t id, size_t n)
 {
     dstate *const s = &d->st[(id & OFFSET_MASK) >> d->shift];
@@ -652,8 +661,24 @@ static inline void skipped(rx_dfa *d, uint32_t id, size_t n)
     if (s->worth > 4096) s->worth = 4096;
     if (RX_LIKELY(s->worth > -512) || !s->skip) return;
     s->skip = false;
-    uint32_t *const row = d->trans + (id & OFFSET_MASK);
-    for (uint32_t c = 0; c < d->eoi; c++) if (row[c] < ID_DEAD && (row[c] & OFFSET_MASK) == (id & OFFSET_MASK)) row[c] &= ~TAG_SKIP;
+    s->asked = TIRED;
+    d->rested = 0;
+    if (d->rests < RESTS) d->special |= SPECIAL_TIRED;
+    tag_loops(d, id & OFFSET_MASK, false);
+}
+/* In short texts there is little to skip, but the next one can be long. So states get another chance there, each time after twice as much text. For the
+ * beginning of a search in at least LONG_TEXT bytes. */
+static RX_COLD void wake(rx_dfa *d)
+{
+    if ((d->rested += LONG_TEXT) < (size_t)LONG_TEXT << d->rests) return;
+    d->special &= (uint8_t)~SPECIAL_TIRED;
+    d->rests++;
+    for (uint32_t i = 0; i < d->nst; i++) if (d->st[i].asked == TIRED) {
+        d->st[i].asked = ASKED;
+        d->st[i].skip = true;
+        d->st[i].worth = 0;
+        tag_loops(d, i << d->shift, true);
+    }
 }
 /* Transitions from other states keep the tag when a state loses it, until they are taken. */
 static RX_COLD void untag(rx_dfa *d, uint32_t id, uint32_t prev, uint8_t b)
@@ -876,20 +901,23 @@ go_on:
 
 /* All searches are there twice: for a DFA with `wide`, and without what that takes, which would cost the others up to 8%. Those for
  * outside must not be called from here as well, or the compiler no longer puts them where they are used: as much again. */
+/* Short texts have nothing to do with SPECIAL_TIRED. */
+static inline bool is_special(const rx_dfa *d, size_t left) { return d->special != SPECIAL_TIRED || left >= LONG_TEXT; }
 static __attribute__((noinline)) int fwd_special(rx_dfa *d, const rx_input *in, const rx_prefilter *pf, size_t limit, size_t *end, uint32_t *pattern)
 {
     if (d->special & SPECIAL_RUN) make_run(d, in->start);
+    if ((d->special & SPECIAL_TIRED) && in->end - in->start >= LONG_TEXT) wake(d);
     return d->wide ? forward(d, in, pf, limit, end, pattern, true) : forward(d, in, pf, limit, end, pattern, false);
 }
 int rx_dfa_fwd(rx_dfa *d, const rx_input *in, const rx_prefilter *pf, size_t *end, uint32_t *pattern)
 {
-    if (RX_UNLIKELY(d->special)) return fwd_special(d, in, pf, RX_NONE, end, pattern);
+    if (RX_UNLIKELY(d->special) && is_special(d, in->end - in->start)) return fwd_special(d, in, pf, RX_NONE, end, pattern);
     return forward(d, in, pf, RX_NONE, end, pattern, false);
 }
 int rx_dfa_fwd_until(rx_dfa *d, const rx_input *in, size_t limit, size_t *end, uint32_t *pattern)
 {
     static const rx_prefilter none = {0};
-    if (RX_UNLIKELY(d->special)) return fwd_special(d, in, &none, limit, end, pattern);
+    if (RX_UNLIKELY(d->special) && is_special(d, in->end - in->start)) return fwd_special(d, in, &none, limit, end, pattern);
     return forward(d, in, &none, limit, end, pattern, false);
 }
 
@@ -1003,11 +1031,14 @@ static inline __attribute__((always_inline)) int hop(rx_dfa *d, const rx_input *
 }
 static __attribute__((noinline)) int hop_special(rx_dfa *d, const rx_input *in, const rx_prefilter *pf, size_t *start, size_t *end, uint32_t *pattern)
 {
-    if (d->special & SPECIAL_RUN) make_run(d, in->start);
-    if (!d->wide) { *start = in->start; return DFA_UNSURE; }     /* that is, search the ordinary way, for this once */
+    const bool once = d->special & SPECIAL_RUN;
+    if (once) make_run(d, in->start);
+    if ((d->special & SPECIAL_TIRED) && in->end - in->start >= LONG_TEXT) wake(d);
+    if (!d->wide && once) { *start = in->start; return DFA_UNSURE; }     /* that is, search the ordinary way, for this once */
+    if (!d->wide) return hop(d, in, pf, start, end, pattern, false);
     return hop(d, in, pf, start, end, pattern, true);
 }
-int rx_dfa_hop(rx_dfa *d, const rx_input *in, const rx_prefilter *pf, size_t *start, size_t *end, uint32_t *pattern) { return RX_UNLIKELY(d->special) ? hop_special(d, in, pf, start, end, pattern) : hop(d, in, pf, start, end, pattern, false); }
+int rx_dfa_hop(rx_dfa *d, const rx_input *in, const rx_prefilter *pf, size_t *start, size_t *end, uint32_t *pattern) { return RX_UNLIKELY(d->special) && is_special(d, in->end - in->start) ? hop_special(d, in, pf, start, end, pattern) : hop(d, in, pf, start, end, pattern, false); }
 
 static inline __attribute__((always_inline)) int reverse(rx_dfa *d, const rx_input *in, size_t from, uint32_t pattern, size_t floor, size_t *start, uint32_t *which, bool wide)
 {
@@ -1069,9 +1100,10 @@ static inline __attribute__((always_inline)) int reverse(rx_dfa *d, const rx_inp
 static __attribute__((noinline)) int reverse_special(rx_dfa *d, const rx_input *in, size_t from, uint32_t pattern, size_t floor, size_t *start, uint32_t *which)
 {
     if (d->special & SPECIAL_RUN) make_run(d, from);
+    if ((d->special & SPECIAL_TIRED) && from - floor >= LONG_TEXT) wake(d);
     return d->wide ? reverse(d, in, from, pattern, floor, start, which, true) : reverse(d, in, from, pattern, floor, start, which, false);
 }
-int rx_dfa_rev(rx_dfa *d, const rx_input *in, size_t from, uint32_t pattern, size_t floor, size_t *start, uint32_t *which) { return RX_UNLIKELY(d->special) ? reverse_special(d, in, from, pattern, floor, start, which) : reverse(d, in, from, pattern, floor, start, which, false); }
+int rx_dfa_rev(rx_dfa *d, const rx_input *in, size_t from, uint32_t pattern, size_t floor, size_t *start, uint32_t *which) { return RX_UNLIKELY(d->special) && is_special(d, from - in->start) ? reverse_special(d, in, from, pattern, floor, start, which) : reverse(d, in, from, pattern, floor, start, which, false); }
 
 static inline __attribute__((always_inline)) int has(rx_dfa *d, const uint8_t *restrict hay, size_t len, const rx_prefilter *pf, bool wide)
 {
@@ -1127,9 +1159,10 @@ gave_up:                                /* a quit byte is always the one before 
 static __attribute__((noinline)) int has_special(rx_dfa *d, const uint8_t *restrict hay, size_t len, const rx_prefilter *pf)
 {
     if (d->special & SPECIAL_RUN) make_run(d, 0);
+    if ((d->special & SPECIAL_TIRED) && len >= LONG_TEXT) wake(d);
     return d->wide ? has(d, hay, len, pf, true) : has(d, hay, len, pf, false);
 }
-int rx_dfa_has(rx_dfa *d, const uint8_t *restrict hay, size_t len, const rx_prefilter *pf) { return RX_UNLIKELY(d->special) ? has_special(d, hay, len, pf) : has(d, hay, len, pf, false); }
+int rx_dfa_has(rx_dfa *d, const uint8_t *restrict hay, size_t len, const rx_prefilter *pf) { return RX_UNLIKELY(d->special) && is_special(d, len) ? has_special(d, hay, len, pf) : has(d, hay, len, pf, false); }
 
 /* Marks the patterns of a match state; true if that is enough. */
 static inline bool mark(const rx_dfa *d, uint32_t id, bool earliest, uint8_t *restrict matched, size_t *restrict count)
@@ -1215,10 +1248,11 @@ static inline __attribute__((always_inline)) int which(rx_dfa *d, const rx_input
 static __attribute__((noinline)) int which_special(rx_dfa *d, const rx_input *in, const rx_prefilter *pf, uint8_t *matched, size_t *count)
 {
     if (d->special & SPECIAL_RUN) make_run(d, in->start);
+    if ((d->special & SPECIAL_TIRED) && in->end - in->start >= LONG_TEXT) wake(d);
     return d->wide ? which(d, in, pf, matched, count, true) : which(d, in, pf, matched, count, false);
 }
-int rx_dfa_which(rx_dfa *d, const rx_input *in, const rx_prefilter *pf, uint8_t *matched, size_t *count) { return RX_UNLIKELY(d->special) ? which_special(d, in, pf, matched, count) : which(d, in, pf, matched, count, false); }
-__attribute__((noinline)) int rx_dfa_part_which(rx_dfa *d, const rx_input *in, const rx_prefilter *pf, uint8_t *matched, size_t *count) { return RX_UNLIKELY(d->special) ? which_special(d, in, pf, matched, count) : which(d, in, pf, matched, count, false); }
+int rx_dfa_which(rx_dfa *d, const rx_input *in, const rx_prefilter *pf, uint8_t *matched, size_t *count) { return RX_UNLIKELY(d->special) && is_special(d, in->end - in->start) ? which_special(d, in, pf, matched, count) : which(d, in, pf, matched, count, false); }
+__attribute__((noinline)) int rx_dfa_part_which(rx_dfa *d, const rx_input *in, const rx_prefilter *pf, uint8_t *matched, size_t *count) { return RX_UNLIKELY(d->special) && is_special(d, in->end - in->start) ? which_special(d, in, pf, matched, count) : which(d, in, pf, matched, count, false); }
 
 /* ---- one step at a time --------------------------------------------------------------------- */
 
